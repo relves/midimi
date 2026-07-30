@@ -202,7 +202,8 @@ _NOTE_TOKEN_RE = re.compile(
 
 # Matches a rest
 _REST_TOKEN_RE = re.compile(
-    r'[zZ]'
+    # z/Z are printed rests; x is an invisible rest, and takes time just the same
+    r'[zZx]'
     r'(?P<num>\d+)?'
     r'(?P<slash>/)?'
     r'(?P<den>\d+)?'
@@ -216,6 +217,45 @@ _START_REPEAT_RE = re.compile(r'\|:')
 _END_REPEAT_RE   = re.compile(r':[\|]|::')
 _FIRST_ENDING_RE = re.compile(r'\[1')
 _SECOND_ENDING_RE = re.compile(r'\[2')
+
+# Broken rhythm: a>b lengthens a and shortens b (a dotted pair); a<b reverses it.
+# Repeated symbols (a>>b) push the ratio further: 3:1 → 7:1 → 15:1.
+_BROKEN_RHYTHM_RE = re.compile(r'>+|<+')
+
+# Tuplet: (p, (p:q, or (p:q:r — p notes in the time of q, applied to r notes.
+_TUPLET_RE = re.compile(r'\((\d+)(?::(\d+)?)?(?::(\d+)?)?')
+
+# An information field on its own line inside the body: K: key change, M: meter
+# change, L: unit-length change, plus non-musical ones (N:, Z:, P:, w:, ...).
+_FIELD_LINE_RE = re.compile(r'[A-Za-z]:[^\n]*')
+
+# Default q (time-of) per p, for simple meters. Compound meters use 3 for 5/7/9.
+_TUPLET_DEFAULT_Q = {2: 3, 3: 2, 4: 3, 6: 2, 8: 3}
+
+
+def _tuplet_spec(raw: str, beats_per_bar: Fraction, ts_den: int) -> tuple[int, Fraction]:
+    """Parse a tuplet token → (notes_affected, duration_factor).
+
+    Follows the ABC standard defaults: (3 is 3 notes in the time of 2, (2 is 2 in
+    the time of 3, and 5/7/9 take their 'time of' from whether the meter is
+    compound.
+    """
+    m = _TUPLET_RE.match(raw)
+    if not m:
+        raise ABCParseError(f"cannot parse tuplet token {raw!r}")
+    p = int(m.group(1))
+    if p < 2:
+        raise ABCParseError(f"tuplet {raw!r} must group at least 2 notes")
+    q_s, r_s = m.group(2), m.group(3)
+    if q_s:
+        q = int(q_s)
+    elif p in _TUPLET_DEFAULT_Q:
+        q = _TUPLET_DEFAULT_Q[p]
+    else:
+        # 5, 7, 9 (and anything unusual): time of 3 in compound meter, else 2.
+        q = 3 if ts_den == 8 and beats_per_bar % Fraction(3, 2) == 0 else 2
+    r = int(r_s) if r_s else p
+    return r, Fraction(q, p)
 
 
 def _parse_duration(num_s: str | None, slash: str | None, den_s: str | None, unit: Fraction) -> Fraction:
@@ -299,13 +339,26 @@ def _tokenize_body(body: str) -> list[tuple[str, str]]:
     tokens = []
     pos = 0
     s = body
+    at_line_start = True
     while pos < len(s):
         ch = s[pos]
 
         # Skip whitespace and newlines
         if ch in ' \t\r\n':
+            if ch == '\n':
+                at_line_start = True
             pos += 1
             continue
+
+        # An information field occupying its own line — musical content never
+        # starts a line with 'X:', so this is unambiguous.
+        if at_line_start:
+            fm = _FIELD_LINE_RE.match(s, pos)
+            if fm:
+                tokens.append(('field', fm.group(0)))
+                pos = fm.end()
+                continue
+        at_line_start = False
 
         # Comment to end of line
         if ch == '%':
@@ -320,6 +373,17 @@ def _tokenize_body(body: str) -> list[tuple[str, str]]:
                 end = len(s) - 1
             tokens.append(('chord_symbol', s[pos:end + 1]))
             pos = end + 1
+            continue
+
+        # Grace notes {...} are ornamental and steal no time from the bar
+        if ch == '{':
+            end = s.find('}', pos + 1)
+            nl = s.find('\n', pos + 1)
+            if end != -1 and (nl == -1 or end < nl):
+                tokens.append(('grace', s[pos:end+1]))
+                pos = end + 1
+            else:
+                pos += 1
             continue
 
         # Tie
@@ -352,6 +416,39 @@ def _tokenize_body(body: str) -> list[tuple[str, str]]:
             pos += 2
             continue
 
+        # Bare digit straight after a barline is a variant ending: |1 ... :|2 ...
+        if ch.isdigit() and tokens and tokens[-1][0] in ('barline', 'start_repeat', 'end_repeat'):
+            kind = 'first_ending' if ch == '1' else 'second_ending'
+            tokens.append((kind, ch))
+            pos += 1
+            continue
+
+        # Broken rhythm > <
+        if ch in '<>':
+            m = _BROKEN_RHYTHM_RE.match(s, pos)
+            tokens.append(('broken_rhythm', m.group(0)))
+            pos = m.end()
+            continue
+
+        # Tuplet (p:q:r — a '(' followed by a digit; a bare '(' is a slur.
+        if ch == '(' and pos + 1 < len(s) and s[pos+1].isdigit():
+            m = _TUPLET_RE.match(s, pos)
+            tokens.append(('tuplet', m.group(0)))
+            pos = m.end()
+            continue
+
+        # Slur parens carry no duration
+        if ch in '()':
+            pos += 1
+            continue
+
+        # Thick-thin start barline [| — must precede the chord branch, or the
+        # scan for a closing ']' runs on to the tune's final '|]'
+        if s[pos:pos+2] == '[|':
+            tokens.append(('barline', '[|'))
+            pos += 2
+            continue
+
         # Inline field [X:...] — must check before chord branch
         # A chord is [note-letters]; an inline field is [letter:...]
         if ch == '[' and pos + 2 < len(s) and s[pos+1].isalpha() and s[pos+2] == ':':
@@ -361,9 +458,12 @@ def _tokenize_body(body: str) -> list[tuple[str, str]]:
                 pos = end + 1
                 continue
 
-        # Chord [CEG...]
+        # Chord [CEG...] — cannot span a line break
         if ch == '[':
             end = s.find(']', pos + 1)
+            nl = s.find('\n', pos + 1)
+            if end != -1 and nl != -1 and nl < end:
+                end = -1
             if end == -1:
                 tokens.append(('unknown', ch))
                 pos += 1
@@ -377,7 +477,12 @@ def _tokenize_body(body: str) -> list[tuple[str, str]]:
             continue
 
         # Rest z/Z
-        if ch in 'zZ':
+        # 'y' is a typesetting spacer and occupies no time at all
+        if ch == 'y':
+            pos += 1
+            continue
+
+        if ch in 'zZx':
             m = _REST_TOKEN_RE.match(s, pos)
             if m:
                 tokens.append(('rest', m.group(0)))
@@ -415,10 +520,13 @@ def _tokenize_body(body: str) -> list[tuple[str, str]]:
             pos += 1
             continue
 
-        # Decorations !...! — captured; unknown names are an error at parse time
+        # Decorations !...! — captured; unknown names are an error at parse time.
+        # A decoration cannot span lines; a lone '!' at end of line is the
+        # deprecated line-break directive and carries no musical meaning.
         if ch == '!':
+            nl = s.find('\n', pos + 1)
             end = s.find('!', pos + 1)
-            if end != -1:
+            if end != -1 and (nl == -1 or end < nl):
                 tokens.append(('decoration', s[pos:end+1]))
                 pos = end + 1
             else:
@@ -446,8 +554,35 @@ def _tokenize_body(body: str) -> list[tuple[str, str]]:
 
 # ── Repeat expansion ──────────────────────────────────────────────────────────
 
+_BARLINE_TOKEN_TYPES = ('barline', 'start_repeat', 'end_repeat')
+
+
+def _ensure_barline(toks: list[tuple[str, str]]) -> None:
+    """Append a barline unless one already closes the list."""
+    if toks and toks[-1][0] not in _BARLINE_TOKEN_TYPES:
+        toks.append(('barline', '|'))
+
+
+def _count_bars(ending_tokens: list[tuple[str, str]]) -> int:
+    """Bars spanned by a variant ending's tokens.
+
+    A trailing bar left open by the caller counts as one more.
+    """
+    n = sum(1 for t, _ in ending_tokens if t in _BARLINE_TOKEN_TYPES)
+    if ending_tokens and ending_tokens[-1][0] not in _BARLINE_TOKEN_TYPES:
+        n += 1
+    return n
+
+
 def _expand_repeats(tokens: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """Expand |: ... :| repeats by duplicating the section."""
+    """Expand |: ... :| repeats by duplicating the section.
+
+    Variant endings are supported in both notations: the ending markers may sit
+    before the closing repeat ([1 ... [2 ... :|) or straddle it, which is what
+    published tunes overwhelmingly use (|1 ... :|2 ...).  The second ending has
+    no closing marker of its own, so it is taken to span as many bars as the
+    first — the standard reading.
+    """
     result = []
     i = 0
     while i < len(tokens):
@@ -456,47 +591,88 @@ def _expand_repeats(tokens: list[tuple[str, str]]) -> list[tuple[str, str]]:
             result.append(tokens[i])
             i += 1
             depth = 1
-            section_tokens = []
+            section_tokens: list[tuple[str, str]] = []
             first_ending_tokens: list[tuple[str, str]] = []
             second_ending_tokens: list[tuple[str, str]] = []
-            in_first = False
-            in_second = False
+            mode = 'section'  # section | first | await_second | second
+            second_bars_target = 0
+            second_bars_seen = 0
             while i < len(tokens):
                 t, r = tokens[i]
+
                 if t == 'start_repeat':
+                    if mode != 'section':
+                        break  # a new repeated section starts; endings are done
                     depth += 1
                     section_tokens.append(tokens[i])
-                elif t == 'end_repeat':
+                    i += 1
+                    continue
+
+                if t == 'end_repeat':
                     depth -= 1
                     if depth == 0:
-                        if first_ending_tokens or second_ending_tokens:
-                            result.extend(section_tokens)
-                            result.extend(first_ending_tokens)
-                            result.append(('barline', '|'))
-                            result.extend(section_tokens)
-                            result.extend(second_ending_tokens)
-                        else:
-                            result.extend(section_tokens)
-                            result.append(('barline', '|'))
-                            result.extend(section_tokens)
+                        nxt = tokens[i + 1][0] if i + 1 < len(tokens) else None
+                        if nxt in ('first_ending', 'second_ending'):
+                            # This :| separates the section from its endings
+                            depth = 1
+                            i += 1
+                            continue
+                        if mode == 'first':
+                            # :| closes the first ending; a |2 may follow
+                            mode = 'await_second'
+                            depth = 1
+                            i += 1
+                            continue
                         i += 1
                         break
-                    else:
-                        section_tokens.append(tokens[i])
-                elif t == 'first_ending':
-                    in_first = True
-                    in_second = False
-                elif t == 'second_ending':
-                    in_second = True
-                    in_first = False
-                else:
-                    if in_first:
-                        first_ending_tokens.append(tokens[i])
-                    elif in_second:
-                        second_ending_tokens.append(tokens[i])
-                    else:
-                        section_tokens.append(tokens[i])
+                    section_tokens.append(tokens[i])
+                    i += 1
+                    continue
+
+                if t == 'first_ending':
+                    # An ending marker doubles as a bar separator
+                    _ensure_barline(section_tokens)
+                    mode = 'first'
+                    i += 1
+                    continue
+
+                if t == 'second_ending':
+                    _ensure_barline(first_ending_tokens)
+                    mode = 'second'
+                    second_bars_target = _count_bars(first_ending_tokens)
+                    second_bars_seen = 0
+                    i += 1
+                    continue
+
+                if mode == 'await_second':
+                    break  # plain |1 ... :| with no second ending
+
+                if mode == 'second':
+                    second_ending_tokens.append(tokens[i])
+                    i += 1
+                    if t == 'barline':
+                        second_bars_seen += 1
+                        if second_bars_seen >= second_bars_target:
+                            break
+                    continue
+
+                if mode == 'first':
+                    first_ending_tokens.append(tokens[i])
+                    i += 1
+                    continue
+
+                section_tokens.append(tokens[i])
                 i += 1
+
+            result.extend(section_tokens)
+            if first_ending_tokens or second_ending_tokens:
+                result.extend(first_ending_tokens)
+                _ensure_barline(result)
+                result.extend(section_tokens)
+                result.extend(second_ending_tokens)
+            else:
+                _ensure_barline(result)
+                result.extend(section_tokens)
         else:
             result.append(tokens[i])
             i += 1
@@ -511,8 +687,8 @@ def _parse_body_to_events(
     key_sig: dict[str, int],
     beats_per_bar: Fraction,
     time_signature: str,
-) -> tuple[list[dict], list[str], float]:
-    """Parse a single-voice ABC body string → (events, errors, total_beats).
+) -> tuple[list[dict], list[str], float, list[dict]]:
+    """Parse a single-voice ABC body → (events, errors, total_beats, chord_symbols).
 
     total_beats includes trailing rests (elapsed beats, not just last event end).
 
@@ -524,6 +700,9 @@ def _parse_body_to_events(
 
     events: list[dict] = []
     errors: list[str] = []
+    # Chord symbols are recorded with their beat rather than pinned to an event,
+    # because in a lead sheet they frequently sit on a rest.
+    chord_symbols: list[dict] = []
 
     bar_num = 1
     beat_in_bar = Fraction(0)
@@ -534,59 +713,127 @@ def _parse_body_to_events(
     pending_decs: list[str] = []  # decorations accumulated before next note
     running_velocity: int = 90
 
+    # Bar lengths are collected and validated after the pass, so that partial
+    # bars that legitimately pair up can be allowed without loosening the check
+    # mid-tune.  The meter in force is recorded per bar, since it can change.
+    completed_bars: list[tuple[int, Fraction, Fraction]] = []
+
+    # Duration modifiers pending from a broken-rhythm or tuplet marker
+    broken_next: Fraction | None = None
+    tuplet_remaining = 0
+    tuplet_factor = Fraction(1)
+    last_dur: Fraction | None = None
+    last_evt_idx: int | None = None
+
+    try:
+        ts_den = int(time_signature.split('/')[1])
+    except (IndexError, ValueError):
+        ts_den = 4
+
     def _reset_bar():
         nonlocal bar_num, beat_in_bar, bar_accidentals
         bar_num += 1
         beat_in_bar = Fraction(0)
         bar_accidentals = {}
 
+    def _modify_dur(dur: Fraction) -> Fraction:
+        """Apply any pending broken-rhythm shortening and tuplet compression."""
+        nonlocal broken_next, tuplet_remaining
+        if broken_next is not None:
+            dur *= broken_next
+            broken_next = None
+        if tuplet_remaining > 0:
+            dur *= tuplet_factor
+            tuplet_remaining -= 1
+        return dur
+
     for tok_type, tok_raw in tokens:
-        if tok_type in ('barline', 'first_ending', 'second_ending'):
+        if tok_type in ('barline', 'first_ending', 'second_ending',
+                        'start_repeat', 'end_repeat'):
             if beat_in_bar > 0:
-                _check_bar(bar_num, beat_in_bar, beats_per_bar, errors, time_signature)
+                completed_bars.append((bar_num, beat_in_bar, beats_per_bar))
             _reset_bar()
+            last_dur = None
+            last_evt_idx = None
             continue
 
-        if tok_type == 'start_repeat':
-            if beat_in_bar > 0:
-                _check_bar(bar_num, beat_in_bar, beats_per_bar, errors, time_signature)
-            _reset_bar()
+        if tok_type == 'chord_symbol':
+            # "Cmaj7" is a guitar chord; a leading ^_<>@ marks free text instead
+            body_text = tok_raw[1:-1].strip() if len(tok_raw) >= 2 else ''
+            if body_text and body_text[0] not in '^_<>@':
+                chord_symbols.append({
+                    'at_beat': float(at_beat),
+                    'symbol': body_text,
+                })
             continue
 
-        if tok_type == 'end_repeat':
-            if beat_in_bar > 0:
-                _check_bar(bar_num, beat_in_bar, beats_per_bar, errors, time_signature)
-            _reset_bar()
+        if tok_type in ('unknown', 'grace'):
             continue
 
-        if tok_type in ('chord_symbol', 'unknown'):
-            continue
-
-        if tok_type == 'inline_field':
-            # [Q:...] → tempo-change event; [V:...] mid-line → error
-            if tok_raw.startswith('[V:') or tok_raw.startswith('[v:'):
+        if tok_type in ('field', 'inline_field'):
+            ftext = tok_raw[1:-1] if tok_type == 'inline_field' else tok_raw
+            # Only mid-line [V:...] switching is rejected; a V: line of its own
+            # is a voice declaration, handled by the multi-voice path.
+            if tok_type == 'inline_field' and ftext[:1] in ('V', 'v'):
                 raise ABCParseError(
                     f"Bar {bar_num}: inline [V:] mid-line voice switching is not supported; "
                     "use stacked [V:id] lines at the start of each line instead."
                 )
-            if tok_raw.upper().startswith('[Q:'):
-                q_val = tok_raw[3:-1].strip()
+            fname = ftext[0].upper()
+            fval = ftext[2:].strip()
+            if fname == 'K':
+                key_sig = _parse_key(fval)
+                bar_accidentals = {}
+            elif fname == 'L':
+                unit_length = _parse_unit_length(fval)
+            elif fname == 'M':
+                m_num, m_den = _parse_meter(fval)
+                beats_per_bar = Fraction(m_num * 4, m_den)
+                time_signature = f"{m_num}/{m_den}"
+                ts_den = m_den
+            elif fname == 'Q':
                 try:
-                    new_tempo = _parse_tempo(q_val)
                     events.append({
                         'at_beat': float(at_beat),
                         'duration_beats': 0.0,
-                        'notes': [],
-                        'note_names': [],
-                        'root': '',
-                        'quality': 'tempo_change',
-                        'octave': 0,
-                        'velocity': 0,
-                        'label': f'Q:{q_val}',
-                        'tempo_bpm': new_tempo,
+                        'notes': [], 'note_names': [], 'root': '',
+                        'quality': 'tempo_change', 'octave': 0, 'velocity': 0,
+                        'label': f'Q:{fval}', 'tempo_bpm': _parse_tempo(fval),
                     })
                 except ABCParseError:
                     pass
+            # Remaining fields (N:, Z:, P:, R:, w:, ...) carry no timing
+            continue
+
+        if tok_type == 'broken_rhythm':
+            n = len(tok_raw)
+            # One '>' is a 3:1 pair, two is 7:1, three is 15:1
+            long_factor = Fraction(2 ** (n + 1) - 1, 2 ** n)
+            short_factor = Fraction(1, 2 ** n)
+            if tok_raw[0] == '>':
+                prev_factor, broken_next = long_factor, short_factor
+            else:
+                prev_factor, broken_next = short_factor, long_factor
+            if last_dur is None:
+                raise ABCParseError(
+                    f"Bar {bar_num}: broken rhythm {tok_raw!r} has no preceding note"
+                )
+            new_dur = last_dur * prev_factor
+            delta = new_dur - last_dur
+            if last_evt_idx is not None:
+                events[last_evt_idx]['duration_beats'] = float(new_dur)
+            at_beat += delta
+            beat_in_bar += delta
+            last_dur = new_dur
+            continue
+
+        if tok_type == 'tuplet':
+            try:
+                tuplet_remaining, tuplet_factor = _tuplet_spec(
+                    tok_raw, beats_per_bar, ts_den
+                )
+            except ABCParseError as e:
+                raise ABCParseError(f"Bar {bar_num}: {e}") from None
             continue
 
         if tok_type in ('decoration', 'shorthand_decoration'):
@@ -609,8 +856,11 @@ def _parse_body_to_events(
                 m.group('den') if m else None,
                 unit_length,
             )
+            dur = _modify_dur(dur)
             at_beat += dur
             beat_in_bar += dur
+            last_dur = dur
+            last_evt_idx = None
             tie_pending = {}
             tie_active = False
             continue
@@ -622,6 +872,7 @@ def _parse_body_to_events(
             dur = _parse_duration(
                 m.group('num'), m.group('slash'), m.group('den'), unit_length
             )
+            dur = _modify_dur(dur)
             midi, note_name = _note_midi_and_name(
                 m.group('letter'), m.group('acc') or '', m.group('octave') or '',
                 key_sig, bar_accidentals,
@@ -634,6 +885,9 @@ def _parse_body_to_events(
                     tie_active = False
                     at_beat += dur
                     beat_in_bar += dur
+                    # A broken rhythm may not retroactively reshape a tied note
+                    last_dur = None
+                    last_evt_idx = None
                     continue
             tie_active = False
             evt_idx = len(events)
@@ -656,6 +910,8 @@ def _parse_body_to_events(
             events.append(evt)
             at_beat += dur
             beat_in_bar += dur
+            last_dur = dur
+            last_evt_idx = evt_idx
             continue
 
         if tok_type == 'chord':
@@ -679,6 +935,7 @@ def _parse_body_to_events(
                 )
             else:
                 dur = unit_length * 4
+            dur = _modify_dur(dur)
 
             chord_midis = []
             chord_names = []
@@ -705,6 +962,8 @@ def _parse_body_to_events(
                         tie_active = False
                         at_beat += dur
                         beat_in_bar += dur
+                        last_dur = None
+                        last_evt_idx = None
                         continue
             tie_active = False
 
@@ -727,27 +986,76 @@ def _parse_body_to_events(
             events.append(evt)
             at_beat += dur
             beat_in_bar += dur
+            last_dur = dur
+            last_evt_idx = evt_idx
             tie_pending = {m: evt_idx for m in chord_midis}
             continue
 
-    # Final bar check (if no trailing barline)
-    if beat_in_bar > 0 and beat_in_bar != beats_per_bar:
-        if beat_in_bar > beats_per_bar + Fraction(1, 64):
-            errors.append(
-                f"bar {bar_num} contains {float(beat_in_bar):.4g} beats; "
-                f"meter {time_signature} expects {float(beats_per_bar):.4g}"
-            )
+    if beat_in_bar > 0:
+        completed_bars.append((bar_num, beat_in_bar, beats_per_bar))
+
+    # Partial bars are legal in two shapes, both of which are really the same
+    # thing — a pickup borrowing its beats from another bar:
+    #
+    #   * a short opening bar (anacrusis), when music follows it, optionally
+    #     balanced by a short closing bar;
+    #   * two adjacent short bars that together make one full bar, which is how
+    #     a part boundary is written when the next part has its own pickup.
+    #
+    # A lone short bar anywhere else is an error, and an over-long bar always is.
+    tol = Fraction(1, 64)
+    n_bars = len(completed_bars)
+    shorts = {
+        idx for idx, (_, beats, expected) in enumerate(completed_bars)
+        if beats < expected - tol
+    }
+    excused: set[int] = set()
+
+    if n_bars > 1 and 0 in shorts:
+        excused.add(0)
+        last = n_bars - 1
+        if last in shorts and abs(
+            completed_bars[0][1] + completed_bars[last][1] - completed_bars[last][2]
+        ) <= tol:
+            excused.add(last)
+
+    for idx in sorted(shorts):
+        nxt = idx + 1
+        if idx in excused or nxt in excused or nxt not in shorts:
+            continue
+        if abs(
+            completed_bars[idx][1] + completed_bars[nxt][1] - completed_bars[nxt][2]
+        ) <= tol:
+            excused |= {idx, nxt}
+
+    for idx, (bnum, beats, expected) in enumerate(completed_bars):
+        if idx in excused:
+            continue
+        _check_bar(bnum, beats, expected, errors, time_signature)
 
     for evt in events:
         evt.pop('_tied', None)
 
-    return events, errors, float(at_beat)
+    return events, errors, float(at_beat), chord_symbols
 
 
 # ── Multi-voice helpers ───────────────────────────────────────────────────────
 
 _V_DECL_RE = re.compile(r'^V:(\S+)(.*)')
 _V_BODY_LINE_RE = re.compile(r'^\[V:([^\]]+)\](.*)')
+
+# key=value voice attributes; the value may be quoted or bare
+_V_ATTR_RE = re.compile(r'(\w+)\s*=\s*("[^"]*"|\S+)')
+
+# Attributes naming the voice
+_V_ATTR_NAME = {'name', 'nm', 'subname', 'sname', 'snm'}
+
+# Attributes that only affect how the score is printed, never playback
+_V_ATTR_IGNORED = {
+    'clef', 'scale', 'stems', 'stem', 'middle', 'stafflines', 'staves',
+    'gchord', 'space', 'merge', 'style', 'bracket', 'brace', 'transpose',
+    'score', 'sound', 'instrument', 'up', 'down',
+}
 
 
 def _parse_voice_declarations(body_lines: list[str]) -> list[dict]:
@@ -774,17 +1082,27 @@ def _parse_voice_declarations(body_lines: list[str]) -> list[dict]:
         seen_ids.add(vid)
         name = vid
         octave_shift = 0
-        nm = re.search(r'name="([^"]*)"', attrs_str)
-        if nm:
-            name = nm.group(1)
-        om = re.search(r'octave=(-?\d+)', attrs_str)
-        if om:
-            octave_shift = int(om.group(1))
         remainder = attrs_str
-        remainder = re.sub(r'name="[^"]*"', '', remainder)
-        remainder = re.sub(r'octave=-?\d+', '', remainder).strip()
-        if remainder:
-            raise ABCParseError(f"V:{vid}: unknown voice attributes: {remainder!r}")
+        for am in _V_ATTR_RE.finditer(attrs_str):
+            key = am.group(1).lower()
+            raw = am.group(2)
+            val = raw[1:-1] if raw.startswith('"') else raw
+            if key in _V_ATTR_NAME:
+                name = val
+            elif key == 'octave':
+                try:
+                    octave_shift = int(val)
+                except ValueError:
+                    raise ABCParseError(
+                        f"V:{vid}: octave= must be a whole number, got {val!r}"
+                    ) from None
+            elif key not in _V_ATTR_IGNORED:
+                raise ABCParseError(f"V:{vid}: unknown voice attribute {key!r}")
+            remainder = remainder.replace(am.group(0), '', 1)
+        if remainder.strip():
+            raise ABCParseError(
+                f"V:{vid}: unknown voice attributes: {remainder.strip()!r}"
+            )
         voices.append({'id': vid, 'name': name, 'octave_shift': octave_shift})
     return voices
 
@@ -813,7 +1131,18 @@ def _split_voice_bodies(body_lines: list[str]) -> dict[str, list[str]]:
                 voice_bodies[vid] = []
             if rest:
                 voice_bodies[vid].append(rest)
-        elif not in_body:
+            continue
+
+        # A bare V:id line switches voice too — the remainder is attributes,
+        # not music, so it is left to _parse_voice_declarations.
+        vm = _V_DECL_RE.match(stripped)
+        if vm:
+            in_body = True
+            current_voice = vm.group(1).strip()
+            voice_bodies.setdefault(current_voice, [])
+            continue
+
+        if not in_body:
             # V: declarations or other pre-body content — skip
             continue
         elif current_voice is not None:
@@ -915,13 +1244,21 @@ def parse_abc(text: str) -> dict:
     key_sig = _parse_key(headers.get('K', 'C'))
     key_name = headers.get('K', 'C').strip()
 
-    # Detect multi-voice: any body line starts with [V:
+    # Detect multi-voice: [V:id] body markers, or two or more voices declared
+    # with bare V: lines (which double as voice switches).
     is_multivoice = any(re.match(r'^\s*\[V:', l) for l in body_lines)
+    if not is_multivoice:
+        declared_ids = {
+            m.group(1) for m in (re.match(r'^\s*V:(\S+)', l) for l in body_lines) if m
+        }
+        is_multivoice = len(declared_ids) >= 2
 
     if not is_multivoice:
         # ── Single-voice path (unchanged) ────────────────────────────────────
         body = '\n'.join(body_lines)
-        events, errors, _ = _parse_body_to_events(body, unit_length, key_sig, beats_per_bar, time_signature)
+        events, errors, _, chord_symbols = _parse_body_to_events(
+            body, unit_length, key_sig, beats_per_bar, time_signature
+        )
 
         if errors:
             raise ABCParseError('\n'.join(errors))
@@ -940,6 +1277,8 @@ def parse_abc(text: str) -> dict:
             'duration_ms': duration_ms,
             'total_beats': total_beats,
             'key': key_name,
+            'chord_symbols': chord_symbols,
+            'bars_validated': True,
             'abc_errors': [],
         }
 
@@ -956,13 +1295,23 @@ def parse_abc(text: str) -> dict:
 
     all_events: list[dict] = []
     all_errors: list[str] = []
+    # Voices often restate the same changes; keep one copy per beat
+    all_chord_symbols: list[dict] = []
+    seen_symbols: set[tuple[float, str]] = set()
     voice_beat_totals: dict[str, float] = {}
 
     for v in voice_decls:
         vid = v['id']
         vname = v.get('name', vid)
         vbody = '\n'.join(voice_bodies.get(vid, []))
-        evts, errs, vbeats = _parse_body_to_events(vbody, unit_length, key_sig, beats_per_bar, time_signature)
+        evts, errs, vbeats, vsyms = _parse_body_to_events(
+            vbody, unit_length, key_sig, beats_per_bar, time_signature
+        )
+        for sym in vsyms:
+            keyed = (sym['at_beat'], sym['symbol'])
+            if keyed not in seen_symbols:
+                seen_symbols.add(keyed)
+                all_chord_symbols.append(sym)
 
         # Apply octave shift (from octave= attribute)
         if v.get('octave_shift', 0):
@@ -1011,6 +1360,8 @@ def parse_abc(text: str) -> dict:
         'total_beats': total_beats,
         'key': key_name,
         'voices': voice_decls,
+        'chord_symbols': sorted(all_chord_symbols, key=lambda s: s['at_beat']),
+        'bars_validated': True,
         'abc_errors': warnings,
     }
 
@@ -1031,10 +1382,20 @@ _KNOWN_DECORATIONS: dict[str, str] = {
     '!crescendo(!': 'skip', '!crescendo)!': 'skip',
     '!diminuendo(!': 'skip', '!diminuendo)!': 'skip',
     '!<(!': 'skip', '!<)!': 'skip', '!>(!': 'skip', '!>)!': 'skip',
-    '!D.C.!': 'skip', '!D.S.!': 'skip', '!segno!': 'skip', '!coda!': 'skip',
+    # Keys are matched lower-cased, so these must be written lower-case
+    '!d.c.!': 'skip', '!d.s.!': 'skip', '!segno!': 'skip', '!coda!': 'skip',
     '!fine!': 'skip', '!>!': 'skip', '!<<!': 'skip', '!>>!': 'skip',
     '!8va!': 'skip', '!8vb!': 'skip',
     '!trem1!': 'skip', '!trem2!': 'skip', '!trem3!': 'skip', '!trem4!': 'skip',
+    # Ornaments, bowings and phrasing marks that carry no playback meaning here
+    '!arpeggio!': 'skip', '!roll!': 'skip', '!slide!': 'skip',
+    '!upbow!': 'skip', '!downbow!': 'skip', '!open!': 'skip',
+    '!thumb!': 'skip', '!snap!': 'skip', '!wedge!': 'skip',
+    '!breath!': 'skip', '!shortphrase!': 'skip', '!mediumphrase!': 'skip',
+    '!longphrase!': 'skip', '!invertedfermata!': 'skip',
+    '!invertedturn!': 'skip', '!pralltriller!': 'skip',
+    '!lowermordent!': 'skip', '!uppermordent!': 'skip',
+    '!trill(!': 'skip', '!trill)!': 'skip',
 }
 
 _SHORTHAND_MAP: dict[str, str] = {
@@ -1111,11 +1472,25 @@ _NOTE_NAMES_SHARP = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#',
 _NOTE_NAMES_FLAT  = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B']
 
 
-def _midi_to_abc_note(midi: int, note_name: str | None = None) -> str:
+_ACC_TO_OFFSET = {'': 0, '#': 1, '##': 2, 'b': -1, 'bb': -2}
+_OFFSET_TO_ABC_ACC = {0: '=', 1: '^', 2: '^^', -1: '_', -2: '__'}
+
+
+def _midi_to_abc_note(
+    midi: int,
+    note_name: str | None = None,
+    key_sig: dict[str, int] | None = None,
+    bar_acc: dict[str, int] | None = None,
+) -> str:
     """Convert a MIDI note number (and optional spelled note name) to ABC note token.
 
     Uses L:1/4 convention (each unit = 1 quarter beat).
     Returns just the letter+accidental+octave part (no duration).
+
+    An accidental stays in force for the rest of its bar, so a natural note has
+    to be written '=' once the key signature or an earlier accidental in the bar
+    has altered that letter.  Pass key_sig and a per-bar bar_acc to get this
+    right; without them the note is spelled as-is.
     """
     if note_name:
         m = re.match(r'^([A-G])(#{1,2}|b{1,2}|bb?)?(-?\d+)$', note_name)
@@ -1136,6 +1511,23 @@ def _midi_to_abc_note(midi: int, note_name: str | None = None) -> str:
         acc = name[1:] if len(name) > 1 else ''
 
     abc_acc = acc.replace('#', '^').replace('b', '_')
+
+    # Decide whether the accidental must be written out, given what is already
+    # in force for this letter in this bar.
+    if bar_acc is not None or key_sig is not None:
+        offset = _ACC_TO_OFFSET.get(acc, 0)
+        in_force = None
+        if bar_acc is not None and letter in bar_acc:
+            in_force = bar_acc[letter]
+        elif key_sig is not None:
+            in_force = key_sig.get(letter, 0)
+        if in_force is None:
+            in_force = 0
+        if offset != in_force:
+            # Must be stated explicitly — including '=' for a natural
+            abc_acc = _OFFSET_TO_ABC_ACC.get(offset, abc_acc)
+        if abc_acc and bar_acc is not None:
+            bar_acc[letter] = offset
 
     if octave == 4:
         abc_letter = letter.upper()
@@ -1218,19 +1610,82 @@ def _split_events_at_bars(events: list[dict], beats_per_bar: float) -> list[dict
     return out
 
 
-def _render_bar_events(bar_evts: list[dict], bar_start: float, bar_end: float) -> str:
+def _split_events_at_symbols(events: list[dict], symbol_beats: list[float]) -> list[dict]:
+    """Split notes that a chord symbol falls inside, joining them with ties.
+
+    A symbol can only be written immediately before a token, so a change landing
+    under a held note needs the note broken at that point.  Ties make this
+    lossless: re-parsing merges the segments back into one note.
+    """
+    if not symbol_beats:
+        return events
+    out: list[dict] = []
+    for e in events:
+        if e.get('quality') == 'tempo_change' or not e.get('notes'):
+            out.append(e)
+            continue
+        start = e['at_beat']
+        end = start + e['duration_beats']
+        cuts = sorted(b for b in symbol_beats if start + 1e-6 < b < end - 1e-6)
+        if not cuts:
+            out.append(e)
+            continue
+        cur = start
+        for cut in cuts + [end]:
+            if cut - cur <= 1e-6:
+                continue
+            seg = dict(e)
+            seg['at_beat'] = cur
+            seg['duration_beats'] = cut - cur
+            seg['_tie'] = True if cut < end - 1e-6 else e.get('_tie', False)
+            out.append(seg)
+            cur = cut
+    return out
+
+
+def _render_bar_events(
+    bar_evts: list[dict],
+    bar_start: float,
+    bar_end: float,
+    key_sig: dict[str, int] | None = None,
+    symbols_at: dict[float, str] | None = None,
+) -> str:
     """Render a list of events within a bar to an ABC token string."""
     bar_tokens: list[str] = []
     prev_end = bar_start
+    # Accidentals in force reset at every barline
+    bar_acc: dict[str, int] = {}
+    pending_symbols = {at: list(syms) for at, syms in (symbols_at or {}).items()}
+
+    def _symbol_prefix(beat: float) -> str:
+        """Chord symbol(s) written at this beat, if any."""
+        for at in list(pending_symbols):
+            if abs(at - beat) < 1e-6:
+                syms = pending_symbols.pop(at)
+                return ''.join(f'"{s}"' for s in syms)
+        return ''
+
+    def _emit_rests(start: float, end: float) -> None:
+        """Emit rests covering start..end, split where chord symbols land.
+
+        Changes often move over a held rest, and a symbol can only be written
+        immediately before a token — so the rest is broken up to carry them.
+        """
+        cur = start
+        for pt in sorted(at for at in pending_symbols if start + 1e-6 < at < end - 1e-6):
+            if pt - cur > 1e-6:
+                bar_tokens.append(f"{_symbol_prefix(cur)}z{_duration_to_abc(pt - cur)}")
+                cur = pt
+        if end - cur > 1e-6:
+            bar_tokens.append(f"{_symbol_prefix(cur)}z{_duration_to_abc(end - cur)}")
     for e in bar_evts:
         if e.get('quality') == 'tempo_change':
             # Inline [Q:...] tempo change event
             bpm = e.get('tempo_bpm', 120)
             bar_tokens.append(f"[Q:{int(round(bpm))}]")
             continue
-        gap = e['at_beat'] - prev_end
-        if gap > 1e-6:
-            bar_tokens.append(f"z{_duration_to_abc(gap)}")
+        if e['at_beat'] - prev_end > 1e-6:
+            _emit_rests(prev_end, e['at_beat'])
         prefix = _event_prefix(e)
         if not e.get('notes'):
             prev_end = e['at_beat'] + e.get('duration_beats', 0)
@@ -1243,22 +1698,23 @@ def _render_bar_events(bar_evts: list[dict], bar_start: float, bar_end: float) -
         if len(e['notes']) == 1:
             note_names = e.get('note_names') or []
             nn = note_names[0] if note_names else None
-            abc_note = _midi_to_abc_note(e['notes'][0], nn)
+            abc_note = _midi_to_abc_note(e['notes'][0], nn, key_sig, bar_acc)
             dur = _duration_to_abc(capped_dur)
-            bar_tokens.append(f"{prefix}{abc_note}{dur}{tie}")
+            sym = _symbol_prefix(e['at_beat'])
+            bar_tokens.append(f"{sym}{prefix}{abc_note}{dur}{tie}")
         elif len(e['notes']) > 1:
             note_names = e.get('note_names') or []
             chord_parts = []
             for i, midi in enumerate(e['notes']):
                 nn = note_names[i] if i < len(note_names) else None
-                chord_parts.append(_midi_to_abc_note(midi, nn))
+                chord_parts.append(_midi_to_abc_note(midi, nn, key_sig, bar_acc))
             dur = _duration_to_abc(capped_dur)
-            bar_tokens.append(f"{prefix}[{''.join(chord_parts)}]{dur}{tie}")
+            sym = _symbol_prefix(e['at_beat'])
+            bar_tokens.append(f"{sym}{prefix}[{''.join(chord_parts)}]{dur}{tie}")
         prev_end = e['at_beat'] + e['duration_beats']
 
-    trailing = bar_end - prev_end
-    if trailing > 1e-6:
-        bar_tokens.append(f"z{_duration_to_abc(trailing)}")
+    if bar_end - prev_end > 1e-6:
+        _emit_rests(prev_end, bar_end)
 
     return ' '.join(bar_tokens) if bar_tokens else 'z'
 
@@ -1294,14 +1750,23 @@ def _to_abc_single(sequence: dict) -> str:
         f"K:{key}",
     ]
 
+    key_sig = _parse_key(key)
+    symbols_at: dict[float, list[str]] = {}
+    for s in sequence.get('chord_symbols') or []:
+        symbols_at.setdefault(float(s['at_beat']), []).append(s['symbol'])
+
     events = sorted(sequence.get('events', []), key=lambda e: e['at_beat'])
     if not events:
         lines.append('')
         return '\n'.join(lines)
     events = _split_events_at_bars(events, beats_per_bar)
+    events = _split_events_at_symbols(events, sorted(symbols_at))
 
     total_beats = sequence.get('total_beats', 0.0)
     n_bars = int(total_beats / beats_per_bar) + (1 if total_beats % beats_per_bar > 1e-6 else 0)
+    if symbols_at:
+        # A turnaround can carry changes past the last note; keep those bars
+        n_bars = max(n_bars, int(max(symbols_at) / beats_per_bar) + 1)
 
     bar_lines: list[str] = []
     all_events = list(events)
@@ -1313,7 +1778,9 @@ def _to_abc_single(sequence: dict) -> str:
             e for e in all_events
             if e['at_beat'] >= bar_start - 1e-6 and e['at_beat'] < bar_end - 1e-6
         ]
-        bar_lines.append(_render_bar_events(bar_evts, bar_start, bar_end))
+        bar_lines.append(
+            _render_bar_events(bar_evts, bar_start, bar_end, key_sig, symbols_at)
+        )
 
     body_lines = []
     for i in range(0, len(bar_lines), 4):
@@ -1353,6 +1820,11 @@ def _to_abc_multi(sequence: dict) -> str:
             vline += f' octave={v["octave_shift"]}'
         lines.append(vline)
 
+    key_sig = _parse_key(key)
+    symbols_at: dict[float, list[str]] = {}
+    for s in sequence.get('chord_symbols') or []:
+        symbols_at.setdefault(float(s['at_beat']), []).append(s['symbol'])
+
     # Group events by voice
     events_by_voice: dict[str, list[dict]] = {v['id']: [] for v in voices}
     for e in sequence.get('events', []):
@@ -1362,9 +1834,15 @@ def _to_abc_multi(sequence: dict) -> str:
     for vid in events_by_voice:
         events_by_voice[vid].sort(key=lambda e: e['at_beat'])
         events_by_voice[vid] = _split_events_at_bars(events_by_voice[vid], beats_per_bar)
+        events_by_voice[vid] = _split_events_at_symbols(
+            events_by_voice[vid], sorted(symbols_at)
+        )
 
     total_beats = sequence.get('total_beats', 0.0)
     n_bars = int(total_beats / beats_per_bar) + (1 if total_beats % beats_per_bar > 1e-6 else 0)
+    if symbols_at:
+        # A turnaround can carry changes past the last note; keep those bars
+        n_bars = max(n_bars, int(max(symbols_at) / beats_per_bar) + 1)
 
     # Build bar-strings per voice
     voice_bar_lines: dict[str, list[str]] = {}
@@ -1379,7 +1857,9 @@ def _to_abc_multi(sequence: dict) -> str:
                 e for e in vevents
                 if e['at_beat'] >= bar_start - 1e-6 and e['at_beat'] < bar_end - 1e-6
             ]
-            vbars.append(_render_bar_events(bar_evts, bar_start, bar_end))
+            vbars.append(
+                _render_bar_events(bar_evts, bar_start, bar_end, key_sig, symbols_at)
+            )
         voice_bar_lines[vid] = vbars
 
     # Interleave voices in 4-bar systems
@@ -1401,7 +1881,16 @@ def per_bar_report(sequence: dict) -> list[str]:
 
     Multi-voice sequences prefix each message with 'voice <name>, '.
     Returns list of error strings (empty = all bars correct).
+
+    Sequences parsed from ABC have already had every bar checked against the
+    meter — parse_abc refuses to return one that does not add up — so there is
+    nothing left to report.  Re-deriving it from events here would only produce
+    false alarms, since events carry no rests and a note tied across a barline
+    belongs to two bars at once.
     """
+    if sequence.get('bars_validated'):
+        return []
+
     voices = sequence.get('voices')
     if not voices:
         return _per_bar_report_single(sequence, sequence.get('events', []))
@@ -1492,12 +1981,15 @@ def _per_bar_report_single(sequence: dict, events: list[dict]) -> list[str]:
     for bar_i in range(n_bars):
         bar_start = bar_i * beats_per_bar
         bar_end = bar_start + beats_per_bar
+        # Any event sounding during the bar counts, clipped to the bar — a note
+        # tied across the barline fills part of both.
         bar_evts = [
             e for e in sorted_events
-            if e['at_beat'] >= bar_start - 1e-6 and e['at_beat'] < bar_end - 1e-6
+            if e['at_beat'] < bar_end - 1e-6
+            and e['at_beat'] + e['duration_beats'] > bar_start + 1e-6
         ]
         occupied = sum(
-            min(e['at_beat'] + e['duration_beats'], bar_end) - e['at_beat']
+            min(e['at_beat'] + e['duration_beats'], bar_end) - max(e['at_beat'], bar_start)
             for e in bar_evts
         )
         if bar_evts and abs(occupied - beats_per_bar) > 0.01:

@@ -126,10 +126,18 @@ Always explain what you're playing so the user learns to connect sound to theory
 
 **Never reconstruct an existing named piece from memory.** LLM recall of exact pitches and rhythms is unreliable.
 
-For any named existing piece (folk tune, classical work, hymn, etc.):
-1. Call **search_corpus** first to find it in the bundled corpus.
+For any named existing piece (folk tune, jazz standard, classical work, hymn, etc.):
+1. Call **search_corpus** first — it covers the local ABC tunebook (Australian and Irish folk
+   tunes, jazz standards, a little classical) and the music21 corpus.
 2. If found, call **import_corpus** to load the real notes as ABC.
-3. If not found in corpus, tell the user to supply a MIDI, MusicXML, or image file — do not guess the notes.
+3. If not found, tell the user to supply a MIDI, MusicXML, or image file — do not guess the notes.
+
+Tunebook imports of jazz standards carry their original chord symbols in the ABC
+("Cmaj7"…). When the user wants to play *over* the tune rather than hear the melody, call
+**start_chart_loop** with that tune's `corpus_path` (or the `sequence_id` you stored it as):
+its written changes become the form directly. Never retype changes you have already imported —
+that is exactly the transcription error importing was meant to avoid. **show_chart** takes the
+same arguments when the user wants to read the changes rather than play over them.
 
 For original compositions and generic theory demonstrations (scales, chord progressions), freely compose.
 
@@ -457,7 +465,7 @@ TOOLS = [
     },
     {
         "name": "search_corpus",
-        "description": "Search the bundled music21 corpus (Bach chorales, folk tunes, etc.) for pieces by title or keyword. Returns a list of results; use import_corpus to load one. For existing named pieces, always search here first before reconstructing from memory.",
+        "description": "Search the bundled tune libraries for pieces by title, composer or keyword. Covers the local ABC tunebook (Australian and Irish/Sally Sloane folk tunes, jazz standards with chord changes, a little classical) and the music21 corpus (Bach chorales, etc.). Returns a list of results; use import_corpus to load one. For existing named pieces, always search here first before reconstructing from memory.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -476,13 +484,13 @@ TOOLS = [
     },
     {
         "name": "import_corpus",
-        "description": "Load a piece from the bundled music21 corpus by its corpus_path (from search_corpus results). Returns normalized ABC notation and a per-bar report. Use this to get note-accurate versions of existing pieces without relying on recall.",
+        "description": "Load a piece from the bundled libraries by its corpus_path (from search_corpus results). Returns normalized ABC notation and a per-bar report. Use this to get note-accurate versions of existing pieces without relying on recall. Tunebook entries keep their original chord symbols, so the changes are ready to loop over.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "corpus_path": {
                     "type": "string",
-                    "description": "The corpus_path from a search_corpus result, e.g. 'bach/bwv1.6.mxl'.",
+                    "description": "The corpus_path from a search_corpus result, e.g. 'tunebook:Jazz songs/Moon River.abc' or 'bach/bwv1.6.mxl'.",
                 },
             },
             "required": ["corpus_path"],
@@ -732,6 +740,21 @@ TOOLS = [
                         "sections for forms with repeats."
                     ),
                 },
+                "sequence_id": {
+                    "type": "string",
+                    "description": (
+                        "Read the changes off a stored sequence instead — the chords written "
+                        "above its staff become the form. This is how you get a standard's real "
+                        "changes: import_corpus it, create_sequence, then pass that id."
+                    ),
+                },
+                "corpus_path": {
+                    "type": "string",
+                    "description": (
+                        "Read the changes straight out of a tunebook entry, e.g. "
+                        "'tunebook:Jazz/moon_river.abc', without storing a sequence first."
+                    ),
+                },
                 "key": {
                     "type": "string",
                     "description": "Transpose to this key, e.g. 'F', 'Bb', 'C'. Omit to use the chart's own key.",
@@ -764,7 +787,9 @@ TOOLS = [
             "backing track. Also reach for it whenever the conversation names a concrete "
             "progression — an example you're explaining, two progressions you're comparing, the "
             "changes of a tune you're discussing — so the user can hear and play against what "
-            "you're describing. Renders a pill in the chat with the form, a live bar cursor and "
+            "you're describing. For a standard, pass sequence_id or corpus_path and its own "
+            "written changes become the form; never retype changes you already imported. "
+            "Renders a pill in the chat with the form, a live bar cursor and "
             "its own play/stop, so don't repeat the grid in your reply. Calling it again "
             "replaces the running loop; no need to stop_loop first."
         ),
@@ -773,6 +798,18 @@ TOOLS = [
             "properties": {
                 "chart_id": {"type": "string", "description": "Built-in chart id, e.g. 'blues-12-bar'."},
                 "chart": {"type": "object", "description": "An ad-hoc chart, same shape as show_chart's 'chart'."},
+                "sequence_id": {
+                    "type": "string",
+                    "description": (
+                        "Loop the changes of a stored sequence — the chords written above its "
+                        "staff, in order, as the form. Use this to back a standard you imported "
+                        "rather than retyping its changes."
+                    ),
+                },
+                "corpus_path": {
+                    "type": "string",
+                    "description": "Loop a tunebook entry's changes directly, e.g. 'tunebook:Jazz/moon_river.abc'.",
+                },
                 "key": {"type": "string", "description": "Key to play in, e.g. 'F', 'C', 'Bb'."},
                 "mode": {
                     "type": "string",
@@ -956,6 +993,25 @@ def build_melody(tool_input: dict) -> dict:
     return sequence
 
 
+def _derived_chart_lines(sequence: dict, *, corpus_path: str | None = None) -> list[str]:
+    """Tell the caller the tune's changes are a playable form, and show them."""
+    try:
+        chart = charts.chart_from_sequence(sequence)
+        rendered = charts.render_chart(chart)
+    except ValueError:
+        # No chords written, or spellings the voicer won't take. Either way there is
+        # nothing to offer here; the chord report above already says what was found.
+        return []
+    source = f"corpus_path={corpus_path!r}" if corpus_path else "sequence_id=<the stored id>"
+    return [
+        "",
+        f"These changes are a playable {rendered['bars']}-bar form. "
+        f"start_chart_loop({source}) backs the user on them — don't retype them.",
+        "",
+        charts.chart_text(rendered, roman=True),
+    ]
+
+
 def _chord_report_lines(sequence: dict) -> list[str]:
     """Report block naming every chord written in the ABC, or [] if there are none."""
     rows = chord_report(sequence)
@@ -1029,14 +1085,34 @@ def _sequence_report(sequence: dict, *, warnings: list[str] | None = None) -> st
 # ── Dispatch ──────────────────────────────────────────────────────────────────
 
 def _resolve_chart_arg(inp: dict) -> charts.Chart:
-    """The chart a chart tool call refers to — a built-in id, or an inline spec."""
+    """The chart a chart tool call refers to — a built-in, an inline spec, or a tune."""
     chart_id = inp.get("chart_id")
     if chart_id:
         return charts.get_chart(chart_id)
     spec = inp.get("chart")
     if spec:
         return charts.chart_from_spec(spec)
-    raise ValueError("Give either 'chart_id' or 'chart'. Call list_charts to see the built-ins.")
+    seq_id = inp.get("sequence_id")
+    if seq_id:
+        row = seq_model.get_sequence(str(seq_id))
+        if not row:
+            raise ValueError(f"No sequence with id {seq_id!r}")
+        return charts.chart_from_sequence(
+            parse_abc(row["abc"]), chart_id=f"sequence-{seq_id}", name=row["title"],
+        )
+    corpus_path = inp.get("corpus_path")
+    if corpus_path:
+        import sequencer.tunebook as tunebook
+        if not tunebook.is_tunebook_path(corpus_path):
+            raise ValueError(
+                f"{corpus_path!r} is not a tunebook path — only the local ABC tunebook "
+                "carries chord symbols. Import it and pass sequence_id instead."
+            )
+        return charts.chart_from_sequence(parse_abc(tunebook.load(corpus_path)))
+    raise ValueError(
+        "Give 'chart_id', 'chart', 'sequence_id' or 'corpus_path'. "
+        "Call list_charts to see the built-ins."
+    )
 
 
 def dispatch_tools(
@@ -1232,31 +1308,90 @@ def dispatch_tools(
 
         elif name == "search_corpus":
             from sequencer.midi_io import search_corpus as _search_corpus
+            import sequencer.tunebook as tunebook
             query = inp.get("query", "")
-            max_results = int(inp.get("max_results", 5))
+            max_results = max(1, min(int(inp.get("max_results", 5)), 20))
+
+            # The local ABC tunebook first — it is the note-accurate, chord-bearing
+            # source; the music21 corpus fills in anything it does not have.
+            lines: list[str] = []
             try:
-                results = _search_corpus(query, max_results=max_results)
+                tb_results = tunebook.search(query, max_results=max_results)
             except Exception as e:
-                yield _err(f"Search error: {e}")
-                continue
-            if not results:
-                yield _ok(f"No corpus results for {query!r}.")
-            else:
-                lines = [f"Found {len(results)} result(s) for {query!r}:"]
-                for i, r in enumerate(results, 1):
-                    comp = f" ({r['composer']})" if r['composer'] else ""
+                tb_results = []
+                lines.append(f"(tunebook search failed: {e})")
+
+            if tb_results:
+                lines.append(f"Tunebook — {len(tb_results)} result(s) for {query!r}:")
+                for i, r in enumerate(tb_results, 1):
+                    bits = [b for b in (
+                        r["composer"],
+                        r["collection"],
+                        f"M:{r['meter']}" if r["meter"] else "",
+                        f"K:{r['key']}" if r["key"] else "",
+                        f"{r['voices']} voices" if r["voices"] > 1 else "",
+                    ) if b]
+                    detail = f"  [{', '.join(bits)}]" if bits else ""
+                    alt = f" (aka {'; '.join(r['alt_titles'])})" if r["alt_titles"] else ""
+                    lines.append(f"{i}. {r['title']}{alt}{detail}")
+                    lines.append(f"   corpus_path: {r['tunebook_path']!r}")
+
+            remaining = max_results - len(tb_results)
+            corpus_results = []
+            if remaining > 0:
+                try:
+                    corpus_results = _search_corpus(query, max_results=remaining)
+                except Exception as e:
+                    lines.append(f"(music21 corpus search failed: {e})")
+
+            if corpus_results:
+                if tb_results:
+                    lines.append("")
+                lines.append(f"music21 corpus — {len(corpus_results)} result(s):")
+                for i, r in enumerate(corpus_results, 1):
+                    comp = f" ({r['composer']})" if r["composer"] else ""
                     lines.append(f"{i}. {r['title']}{comp} — corpus_path: {r['corpus_path']!r}")
+
+            if not tb_results and not corpus_results:
+                st = tunebook.stats()
+                yield _ok(
+                    f"No results for {query!r}. "
+                    f"The tunebook holds {st['playable']} playable tunes across "
+                    f"{len(st['collections'])} collections "
+                    f"({', '.join(sorted(st['collections']))})."
+                )
+            else:
                 lines.append("\nUse import_corpus(corpus_path=...) to load one.")
                 yield _ok("\n".join(lines))
 
         elif name == "import_corpus":
             from sequencer.midi_io import load_corpus_entry
+            import sequencer.tunebook as tunebook
             corpus_path = inp.get("corpus_path", "")
-            try:
-                sequence, dropped = load_corpus_entry(corpus_path)
-            except Exception as e:
-                yield _err(f"Import error: {e}")
-                continue
+            if tunebook.is_tunebook_path(corpus_path):
+                # Already ABC — parse it directly so chord symbols and phrasing
+                # survive instead of being lost through a format conversion.
+                try:
+                    abc_text = tunebook.load(corpus_path)
+                except ValueError as e:
+                    yield _err(f"Import error: {e}")
+                    continue
+                try:
+                    sequence = parse_abc(abc_text)
+                except ABCParseError as e:
+                    yield _err(
+                        f"Tunebook entry {corpus_path!r} does not parse cleanly:\n{e}\n"
+                        "This is a transcription error in the source file, not a "
+                        "playback problem — pick another tune."
+                    )
+                    continue
+                dropped = ""
+            else:
+                try:
+                    sequence, dropped = load_corpus_entry(corpus_path)
+                except Exception as e:
+                    yield _err(f"Import error: {e}")
+                    continue
             normalized = to_abc(sequence)
             bar_msgs = per_bar_report(sequence)
             lines = [
@@ -1269,6 +1404,9 @@ def dispatch_tools(
             lines += ["", "Per-bar report:"]
             lines += (bar_msgs if bar_msgs else ["  All bars correct."])
             lines += _chord_report_lines(sequence)
+            lines += _derived_chart_lines(
+                sequence, corpus_path=corpus_path if tunebook.is_tunebook_path(corpus_path) else None
+            )
             lines += ["", "Normalized ABC:", normalized]
             yield _ok("\n".join(lines))
 

@@ -160,12 +160,44 @@ M:4/4
 L:1/4
 Q:120
 K:C
-V:1 name="melody" clef=treble
+V:1 name="melody" wibble=3
 [V:1] c d e f |
 """
         with pytest.raises(ABCParseError) as exc:
             parse_abc(abc)
         assert "unknown" in str(exc.value).lower()
+
+    def test_printing_only_voice_attributes_accepted(self):
+        """clef=/scale= affect engraving only, so they must not be fatal."""
+        abc = """X:1
+T:T
+M:4/4
+L:1/4
+Q:120
+K:C
+V:1 name="melody" clef=treble scale=1.2
+V:2 name=bass clef=bass
+[V:1] c d e f |
+[V:2] C D E F |
+"""
+        seq = parse_abc(abc)
+        assert [v["name"] for v in seq["voices"]] == ["melody", "bass"]
+
+    def test_unquoted_voice_name_accepted(self):
+        """name=melody without quotes is valid ABC."""
+        abc = """X:1
+T:T
+M:4/4
+L:1/4
+Q:120
+K:C
+V:1 name=melody
+V:2 name=bass
+[V:1] c d e f |
+[V:2] C D E F |
+"""
+        seq = parse_abc(abc)
+        assert [v["name"] for v in seq["voices"]] == ["melody", "bass"]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -709,3 +741,81 @@ class TestRoundTripCrossBar:
         assert [v["id"] for v in seq["voices"]] == ["1", "2"]
         voice2_notes = [e for e in seq["events"] if e.get("voice") == "2"]
         assert len(voice2_notes) == 2
+
+
+class TestVoiceDeclarationLines:
+    """V: lines double as voice switches, not just declarations."""
+
+    def test_two_v_lines_without_bracket_markers(self):
+        """Voices declared with bare V: lines are still two voices."""
+        abc = """X:1
+T:T
+M:4/4
+L:1/4
+Q:120
+K:C
+V:melody
+c d e f |
+V:bass
+C D E F |
+"""
+        seq = parse_abc(abc)
+        assert [v["name"] for v in seq["voices"]] == ["melody", "bass"]
+
+    def test_interleaved_v_lines_accumulate(self):
+        """A V: id repeated later in the body continues that same voice."""
+        abc = """X:1
+T:T
+M:4/4
+L:1/4
+Q:120
+K:C
+V:melody
+c d e f |
+V:bass
+C D E F |
+V:melody
+g a b c' |
+V:bass
+G A B c |
+"""
+        seq = parse_abc(abc)
+        assert len(seq["voices"]) == 2
+        per_voice = {}
+        for e in seq["events"]:
+            per_voice.setdefault(e["voice"], []).append(e)
+        assert len(per_voice["melody"]) == 8
+        assert len(per_voice["bass"]) == 8
+        # Second system starts at bar 2, not appended after the first voice
+        assert seq["total_beats"] == 8.0
+
+    def test_single_v_line_stays_single_voice(self):
+        """One declared voice does not need the multi-voice path."""
+        abc = """X:1
+T:T
+M:4/4
+L:1/4
+Q:120
+K:C
+V:1 name=melody
+c d e f |
+"""
+        seq = parse_abc(abc)
+        assert not seq.get("voices") or len(seq["voices"]) == 1
+
+    def test_invisible_rests_pad_a_chord_voice(self):
+        """The lead-sheet idiom: a chord voice padded with x rests."""
+        abc = """X:1
+T:T
+M:4/4
+L:1/4
+Q:120
+K:C
+V:chords
+"C"x4 | "G7"x4 |
+V:melody
+c d e f | g4 |
+"""
+        seq = parse_abc(abc)
+        assert len(seq["voices"]) == 2
+        assert seq["total_beats"] == 8.0

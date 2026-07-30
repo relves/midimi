@@ -32,6 +32,8 @@ class TestGoldenMidi:
     def test_all_qualities_all_roots(self, golden):
         mismatches = []
         for q in sorted(CHORD_INTERVALS):
+            if q not in golden:
+                continue  # postdates the snapshot — pinned by TestQualitiesAddedSinceGolden
             for r in ROOTS:
                 expected = golden.get(q, {}).get(r, {})
                 if "error" in expected:
@@ -52,6 +54,8 @@ class TestGoldenNames:
     def test_all_qualities_all_roots(self, golden):
         mismatches = []
         for q in sorted(CHORD_INTERVALS):
+            if q not in golden:
+                continue  # postdates the snapshot — pinned by TestQualitiesAddedSinceGolden
             for r in ROOTS:
                 expected = golden.get(q, {}).get(r, {})
                 if "error" in expected:
@@ -60,6 +64,29 @@ class TestGoldenNames:
                 if got != expected.get("names"):
                     mismatches.append(f"{q}/{r}: got {got} expected {expected.get('names')}")
         assert not mismatches, "\n".join(mismatches)
+
+
+class TestQualitiesAddedSinceGolden:
+    """Qualities added after the golden snapshot, pinned here instead.
+
+    The golden file is a snapshot of the original hand-rolled theory layer, so a quality
+    it never knew about has no expected value there. These are the altered dominants the
+    jazz lead sheets in tunes/ actually write.
+    """
+
+    NEW = {
+        "dominant7b5":   ['C4', 'E4', 'Gb4', 'Bb4'],
+        "dominant9#5":   ['C4', 'E4', 'G#4', 'Bb4', 'D5'],
+        "dominant7#5b9": ['C4', 'E4', 'G#4', 'Bb4', 'Db5'],
+    }
+
+    def test_not_in_golden(self, golden):
+        # If one of these ever lands in golden, delete it here rather than testing twice.
+        assert not (set(self.NEW) & set(golden))
+
+    def test_spellings(self):
+        for quality, expected in self.NEW.items():
+            assert chord_note_names('C', quality, 4) == expected, quality
 
 
 class TestNormalizeQuality:

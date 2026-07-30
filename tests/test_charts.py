@@ -6,8 +6,12 @@ from sequencer import charts
 from sequencer.charts import (
     Numeral,
     apply_mode,
+    canonical_symbol,
+    chart_from_sequence,
     chart_from_spec,
     chart_text,
+    lead_sheet_symbol,
+    split_bass,
     get_chart,
     list_charts,
     numeral_for_symbol,
@@ -345,3 +349,259 @@ def test_start_chart_loop_emits_a_pill_and_a_restorable_record(tmp_path):
 
     result = next(p for k, p in out if k == "result")
     assert not result.get("is_error"), result["content"]
+
+
+# ── Changes read off a tune ───────────────────────────────────────────────────
+
+def _seq(abc: str) -> dict:
+    from sequencer.abc import parse_abc
+    return parse_abc(abc)
+
+
+TWO_BAR = """X:1
+T:Two Bar
+M:4/4
+L:1/4
+K:C
+"C"C D E F | "G7"G A B c |
+"""
+
+
+def test_chart_from_sequence_gives_each_chord_the_beats_until_the_next():
+    chart = chart_from_sequence(_seq(TWO_BAR))
+    assert [(s["symbol"], s["beats"]) for s in chart.sections[0].slots] == [
+        ("C", 4.0), ("G7", 4.0),
+    ]
+    assert chart.key == "C"
+    assert chart.time_signature == "4/4"
+
+
+def test_chart_from_sequence_holds_the_last_chord_to_the_end_of_its_bar():
+    """The final chord has no successor, so it runs to the end of the form — and the
+    form is rounded out to whole bars so the loop point lands on a downbeat."""
+    chart = chart_from_sequence(_seq("""X:1
+M:4/4
+L:1/4
+K:C
+"C"C D E F | "G7"G2 z2 |
+"""))
+    assert [s["beats"] for s in chart.sections[0].slots] == [4.0, 4.0]
+    assert render_chart(chart)["bars"] == 2
+
+
+def test_chart_from_sequence_merges_a_restated_chord():
+    chart = chart_from_sequence(_seq("""X:1
+M:4/4
+L:1/4
+K:C
+"C"C D E F | "C"C D E F | "G7"G A B c |
+"""))
+    assert [(s["symbol"], s["beats"]) for s in chart.sections[0].slots] == [
+        ("C", 8.0), ("G7", 4.0),
+    ]
+
+
+def test_chart_from_sequence_drops_the_pickup_before_the_first_chord():
+    """Anacrusis notes sit before the first change; the form starts at the change."""
+    chart = chart_from_sequence(_seq("""X:1
+M:4/4
+L:1/4
+K:C
+E | "C"C D E F | "G7"G A B c |
+"""))
+    assert [(s["symbol"], s["beats"]) for s in chart.sections[0].slots] == [
+        ("C", 4.0), ("G7", 4.0),
+    ]
+
+
+def test_chart_from_sequence_needs_chords():
+    with pytest.raises(ValueError, match="no chord symbols"):
+        chart_from_sequence(_seq("X:1\nM:4/4\nL:1/4\nK:C\nC D E F |\n"))
+
+
+def test_chart_from_sequence_refuses_chords_the_voicer_cannot_play():
+    with pytest.raises(ValueError, match="voicer can read"):
+        chart_from_sequence(_seq('X:1\nM:4/4\nL:1/4\nK:C\n"Cwibble"C D E F |\n'))
+
+
+def test_chart_from_sequence_keeps_the_written_spelling():
+    """Fma7 must not come back as F. Extensions survive because a literal-symbol chart
+    is passed through rather than analysed into a numeral and re-spelled."""
+    chart = chart_from_sequence(_seq('X:1\nM:4/4\nL:1/4\nK:C\n"Fma7"F A c e | "Bo7"B, d f a |\n'))
+    symbols = [s["symbol"] for s in render_chart(chart)["slots"]]
+    assert symbols == ["Fmaj7", "Bdim7"]
+
+
+def test_render_chart_still_transposes_a_numeral_chart():
+    """The verbatim path must not disturb the built-ins, which are authored as numerals."""
+    rendered = render_chart(get_chart("blues-12-bar"), key="F", mode="dominant7")
+    assert rendered["slots"][0]["symbol"] == "F7"
+
+
+# ── Lead-sheet annotations ────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("raw,expected", [
+    ("Cmaj7", "Cmaj7"),
+    ("(G7)", None),          # an offered substitution, not a change
+    ("/Ab", None),           # a bass note under the chord already sounding
+    ("Fo7 (Bb9)", "Fo7"),    # trailing alternative — the uppercase root gives it away
+    ("F#m7 (b5)", "F#m7 (b5)"),   # a parenthesised alteration IS part of the name
+    ("C7(b9)", "C7(b9)"),
+    ("D7 or G7", "D7"),
+    ("", None),
+    (".", None),
+])
+def test_lead_sheet_symbol(raw, expected):
+    assert lead_sheet_symbol(raw) == expected
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("G7/B", ("G7", "B")),
+    ("Eb/Bb", ("Eb", "Bb")),
+    ("C", ("C", None)),
+    ("6/9", ("6/9", None)),      # not a bass note; leave the symbol alone
+    ("Cmaj7", ("Cmaj7", None)),
+])
+def test_split_bass(raw, expected):
+    assert split_bass(raw) == expected
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("F#m7 (b5)", "F#m7b5"),
+    ("Cma7", "Cmaj7"),
+    ("B7(b9)", "B7b9"),
+    ("Bo7", "Bdim7"),
+    ("Cmaj7", "Cmaj7"),
+])
+def test_canonical_symbol_regularises_the_quality_but_not_the_root(raw, expected):
+    assert canonical_symbol(raw) == expected
+
+
+def test_canonical_symbol_leaves_what_it_cannot_parse():
+    assert canonical_symbol("Cwibble") == "Cwibble"
+
+
+def test_slash_bass_reaches_the_bass_track():
+    """A written descending bass line is the point of these arrangements, so the bass
+    plays the slash note rather than the chord root."""
+    from sequencer.loop import LoopConfig, render
+
+    chart = chart_from_sequence(_seq('X:1\nM:4/4\nL:1/4\nK:C\n"G7"G A B c | "G7/B"B c d e |\n'))
+    slots = to_loop_chords(render_chart(chart))
+    assert slots == [
+        {"symbol": "G7", "beats": 4.0},
+        {"symbol": "G7", "beats": 4.0, "bass": "B"},
+    ]
+
+    rendered = render(LoopConfig(chords=slots, click=False, comp=False, count_in_bars=0))
+    bass_notes = {int(beat): note for beat, on, note, _v, _c in rendered.actions if on}
+    assert bass_notes[0] % 12 == 7   # G under the first bar
+    assert bass_notes[4] % 12 == 11  # B under the second
+
+
+def test_a_transposed_slash_bass_moves_with_the_chord():
+    chart = chart_from_spec({
+        "key": "C", "slots": [{"symbol": "G7", "bass": "B", "bars": 1}],
+    })
+    rendered = render_chart(chart, key="D")
+    assert rendered["slots"][0]["symbol"] == "A7"
+    assert rendered["slots"][0]["bass"] == "C#"
+
+
+def test_chart_text_shows_the_slash_bass():
+    chart = chart_from_spec({"key": "C", "slots": [{"symbol": "G7", "bass": "B", "bars": 1}]})
+    assert "G7/B" in chart_text(render_chart(chart), roman=False)
+
+
+# ── Tunebook end to end ───────────────────────────────────────────────────────
+
+def test_every_tune_with_changes_yields_a_playable_chart():
+    """The corpus is the real test: whatever the engravers wrote must either become a
+    form the voicer can play, or say plainly why not."""
+    import sequencer.tunebook as tunebook
+    from sequencer.abc import parse_abc
+
+    from sequencer.loop import LoopConfig, render
+
+    charted = 0
+    for entry in tunebook.index():
+        if not entry.get("playable"):
+            continue
+        sequence = parse_abc(tunebook.load(entry["tunebook_path"]))
+        try:
+            chart = chart_from_sequence(sequence)
+        except ValueError as e:
+            # Some tunes carry only text annotations ("lead-in"), not chords.
+            assert "no chord symbols" in str(e), f"{entry['title']}: {e}"
+            continue
+        rendered = render_chart(chart)
+        render(LoopConfig(chords=to_loop_chords(rendered),
+                          time_signature=rendered["time_signature"], count_in_bars=0))
+        charted += 1
+    assert charted >= 45
+
+
+def test_start_chart_loop_can_take_its_form_from_a_tunebook_entry(tmp_path):
+    """'Loop the changes to Moon River' — no retyping, straight off the sheet."""
+    import json
+
+    import sequencer.engine as engine
+    import sequencer.loop as loop
+    import sequencer.tunebook as tunebook
+    import tools as tools_mod
+
+    hit = tunebook.search("moon river", max_results=1)[0]
+
+    engine.set_note_fns(lambda *a, **k: None, lambda *a, **k: None, lambda *a, **k: None, None)
+    try:
+        out = list(tools_mod.dispatch_tools(
+            [{"name": "start_chart_loop", "id": "t1",
+              "input": {"corpus_path": hit["tunebook_path"], "click": False}}],
+            session_id="s1", asst_msg_id="a", note_registry={}, sequence_registry={},
+            resolve_sequence=lambda i: None, sequence_pill_fn=None, audio_pill_fn=None,
+            loop_pill_fn=lambda chart, options: json.dumps({"chart": chart, "options": options}),
+            generated_dir=tmp_path, play_notes_bg=None,
+        ))
+    finally:
+        loop.stop()
+
+    result = next(p for k, p in out if k == "result")
+    assert not result.get("is_error"), result["content"]
+
+    pill = json.loads(next(p for k, p in out if k == "sse"))
+    assert pill["chart"]["name"] == "Moon River"
+    assert pill["chart"]["time_signature"] == "3/4"
+    assert pill["chart"]["slots"][0]["symbol"] == "Cmaj7"
+
+
+def test_import_corpus_offers_the_changes_as_a_form(tmp_path):
+    import json
+
+    import sequencer.tunebook as tunebook
+    import tools as tools_mod
+
+    hit = tunebook.search("moon river", max_results=1)[0]
+    out = list(tools_mod.dispatch_tools(
+        [{"name": "import_corpus", "id": "t1", "input": {"corpus_path": hit["tunebook_path"]}}],
+        session_id="s1", asst_msg_id="a", note_registry={}, sequence_registry={},
+        resolve_sequence=lambda i: None, sequence_pill_fn=None, audio_pill_fn=None,
+        loop_pill_fn=None, generated_dir=tmp_path, play_notes_bg=None,
+    ))
+    content = next(p for k, p in out if k == "result")["content"]
+    assert "playable 30-bar form" in content
+    assert "start_chart_loop" in content
+
+
+def test_a_turnaround_change_past_the_last_note_still_gets_a_bar():
+    """Lead sheets write the turnaround chord over the final bar even when the melody has
+    already stopped. Ending the form at the last note would drop it."""
+    chart = chart_from_sequence(_seq("""X:1
+M:4/4
+L:1/4
+K:C
+"C"C D E F | "G7"G4 |]
+"""))
+    assert [(s["symbol"], s["beats"]) for s in chart.sections[0].slots] == [
+        ("C", 4.0), ("G7", 4.0),
+    ]
+    assert render_chart(chart)["bars"] == 2

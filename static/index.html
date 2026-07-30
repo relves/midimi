@@ -2330,6 +2330,7 @@
     let _cardPrompt = null;      // the public (answer-free) prompt being shown
     let _cardResponse = null;    // last /drill/cards/next payload, for re-render
 let _cardSegments = 0;       // guide tones: chords captured so far
+    let _cardKind = null;        // kind picked from the grid; null = mixed due queue
 
     async function loadCardGrid() {
       let s;
@@ -2341,14 +2342,11 @@ let _cardSegments = 0;       // guide tones: chords captured so far
           const title = `${i.item}: ${i.box ? 'box ' + i.box : 'locked'}${i.due ? ' · due now' : ''}`;
           return `<span class="card-pip ${i.due ? 'due' : ''}" style="background:${fill}" title="${title}"></span>`;
         }).join('');
-        // Unlocked rows drive the normal progression (serve whatever's due);
-        // any row can also be launched directly — a dev/testing jump that
-        // bypasses the unlock gate without touching the progression.
-        const click = k.unlocked
-          ? `onclick="cardNext()"`
-          : `onclick="cardNext('${k.kind}')"`;
+        // A row drills that kind. Unlocked kinds grade into the progression;
+        // locked ones are a practice-only jump past the unlock gate.
+        const click = `onclick="cardNext('${k.kind}')"`;
         const title = k.unlocked
-          ? 'Click to drill harmony cards'
+          ? 'Click to drill this card type'
           : 'Locked — click to jump in anyway (practice only, no progress saved)';
         return `<div class="card-row ${k.unlocked ? '' : 'locked'}" ${click} title="${title}">
             <span class="kind-name">${KIND_LABELS[k.kind] || k.kind}</span>
@@ -2359,6 +2357,7 @@ let _cardSegments = 0;       // guide tones: chords captured so far
     }
 
     async function cardNext(kind) {
+      _cardKind = kind || null;
       _cardSegments = 0;
       _drillRecording = false;
       const body = document.getElementById('drill-body');
@@ -2572,7 +2571,7 @@ let _cardSegments = 0;       // guide tones: chords captured so far
         ${detail}
         <div>
           <button class="drill-btn secondary" onclick="cardHear()">▶ Hear it</button>
-          <button class="drill-btn" onclick="cardNext()">Next</button>
+          <button class="drill-btn" onclick="cardNext(_cardKind)">Next</button>
         </div>`;
 
       // Stash the notes to sound on "Hear it": for ear cards that's what was played.

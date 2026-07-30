@@ -114,6 +114,7 @@ def build_chart(chords: list[dict], time_signature: str) -> list[dict]:
             raise ValueError(f"Chord {symbol!r} has non-positive length")
         slots.append({
             "symbol": symbol,
+            "bass": entry.get("bass"),   # slash-chord bass note, e.g. the B of G7/B
             "start_beat": at,
             "beats": length,
             "bar": int(at // bpb) + 1,
@@ -182,7 +183,12 @@ def _bass_hit_beats(chart: list[dict], bpb: float, total: float) -> list[float]:
     return sorted(h for h in hits if h < total - 1e-9)
 
 
-def _root_midi(symbol: str) -> int | None:
+def _root_midi(symbol: str, bass: str | None = None) -> int | None:
+    """The note the bass plays: the slash bass when one is written, else the root."""
+    if bass:
+        pc = NOTE_NAMES.get(bass)
+        if pc is not None:
+            return BASS_OCTAVE_BASE + pc
     root, _quality = _parse_chord_symbol_to_root_quality(symbol)
     pc = NOTE_NAMES.get(root)
     if pc is None:
@@ -244,7 +250,8 @@ def render(config: LoopConfig) -> RenderedLoop:
         hits = _bass_hit_beats(chart, bpb, total)
         for i, hit in enumerate(hits):
             nxt = hits[i + 1] if i + 1 < len(hits) else total
-            root = _root_midi(chart[chord_index_at(chart, hit)]["symbol"])
+            slot = chart[chord_index_at(chart, hit)]
+            root = _root_midi(slot["symbol"], slot.get("bass"))
             if root is None:
                 continue
             add(hit, hit + (nxt - hit) * BASS_GATE, [root], BASS_VELOCITY, BASS_CHANNEL)

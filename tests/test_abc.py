@@ -416,3 +416,317 @@ class TestUnnamedChords:
     def test_dyads_are_never_flagged(self):
         seq = parse_abc("X:1\nT:t\nM:4/4\nL:1/4\nQ:96\nK:C\n[C^F]4 |")
         assert unnamed_chords(seq) == []
+
+
+# ── Broken rhythm, tuplets, pickups and other standard ABC notation ───────────
+
+def _durs(abc):
+    return [e["duration_beats"] for e in parse_abc(abc)["events"]]
+
+
+def _tune(body, meter="4/4", unit="1/4", key="C"):
+    return f"X:1\nT:test\nM:{meter}\nL:{unit}\nQ:120\nK:{key}\n{body}"
+
+
+class TestBrokenRhythm:
+    def test_dotted_pair(self):
+        """a>b lengthens a by half and shortens b to match."""
+        assert _durs(_tune("|B>A c2|")) == [1.5, 0.5, 2.0]
+
+    def test_reverse_dotted_pair(self):
+        """a<b is the mirror of a>b."""
+        assert _durs(_tune("|B<A c2|")) == [0.5, 1.5, 2.0]
+
+    def test_double_broken_rhythm(self):
+        """a>>b is a 7:1 split."""
+        assert _durs(_tune("|B>>A c2|")) == [1.75, 0.25, 2.0]
+
+    def test_whitespace_around_symbol(self):
+        """Spaces around > are allowed."""
+        assert _durs(_tune("|B > A c2|")) == [1.5, 0.5, 2.0]
+
+    def test_preserves_bar_length(self):
+        """A dotted pair leaves the bar total unchanged."""
+        assert parse_abc(_tune("|B>A c2|"))["total_beats"] == 4.0
+
+    def test_leading_symbol_is_an_error(self):
+        """A broken rhythm with nothing before it cannot be applied."""
+        with pytest.raises(ABCParseError, match="no preceding note"):
+            parse_abc(_tune("|>A c2|"))
+
+
+class TestTuplets:
+    def test_triplet_compresses_to_two_units(self):
+        """(3 plays 3 notes in the time of 2."""
+        assert _durs(_tune("|(3ccc c2|")) == [pytest.approx(2 / 3)] * 3 + [2.0]
+
+    def test_triplet_keeps_bar_valid(self):
+        abc = _tune("|BE (3EEE EDEF|", meter="4/4", unit="1/8", key="G")
+        assert parse_abc(abc)["total_beats"] == 4.0
+
+    def test_duplet_expands_to_three_units(self):
+        """(2 plays 2 notes in the time of 3."""
+        assert _durs(_tune("|(2cc|", meter="3/4", unit="1/4")) == [1.5, 1.5]
+
+    def test_explicit_ratio(self):
+        """(3:2:3 states p:q:r explicitly."""
+        assert _durs(_tune("|(3:2:3ccc c2|")) == [pytest.approx(2 / 3)] * 3 + [2.0]
+
+    def test_only_r_notes_affected(self):
+        """The tuplet stops applying after r notes."""
+        durs = _durs(_tune("|(3ccc cc2|", meter="5/4"))
+        assert durs[3] == 1.0
+
+    def test_slur_is_not_a_tuplet(self):
+        """A bare '(' is a slur and carries no duration change."""
+        assert _durs(_tune("|(cd) e2|")) == [1.0, 1.0, 2.0]
+
+
+class TestPickupBars:
+    def test_anacrusis_allowed(self):
+        """A short opening bar is a pickup."""
+        seq = parse_abc(_tune("G|GEFG AFGA|", unit="1/8", key="G"))
+        assert seq["total_beats"] == 4.5
+
+    def test_pickup_and_complementary_final_bar(self):
+        """Pickup plus a short closing bar that completes it."""
+        parse_abc(_tune("c|c c c c|c c c|"))
+
+    def test_final_bar_short_without_pickup_raises(self):
+        """A short last bar is only legal as a pickup's complement."""
+        with pytest.raises(ABCParseError, match="bar 2"):
+            parse_abc(_tune("c c c c|c c c|"))
+
+    def test_single_short_bar_raises(self):
+        """One short bar on its own is not a pickup."""
+        with pytest.raises(ABCParseError, match="bar 1"):
+            parse_abc(_tune("c c|"))
+
+    def test_part_boundary_split_bar(self):
+        """Two adjacent short bars making one full bar — a part boundary."""
+        parse_abc(_tune("|c c c c|c c|c c|c c c c|"))
+
+    def test_mid_tune_short_bar_still_raises(self):
+        """A lone short bar mid-tune remains an error."""
+        with pytest.raises(ABCParseError, match="bar 2"):
+            parse_abc(_tune("c c c c|c c|c c c c|c c c c|"))
+
+    def test_mid_tune_long_bar_still_raises(self):
+        """An over-long bar is always an error, pickup or not."""
+        with pytest.raises(ABCParseError, match="bar 3"):
+            parse_abc(_tune("c|c c c c|c c c c c c|c c c|"))
+
+    def test_over_long_first_bar_raises(self):
+        """A pickup is short by definition; a long opening bar is wrong."""
+        with pytest.raises(ABCParseError, match="bar 1"):
+            parse_abc(_tune("c c c c c c|c c c c|"))
+
+
+class TestVariantEndings:
+    def test_endings_straddling_the_repeat(self):
+        """|1 ... :|2 ... — the published form, ending 2 after the :|."""
+        seq = parse_abc(_tune("|:C4:|1 D4:|2 E4|"))
+        # section, ending 1, section again, then ending 2
+        assert [e["label"] for e in seq["events"]] == ["C4", "D4", "C4", "E4"]
+
+    def test_endings_before_the_repeat(self):
+        """[1 ... [2 ... :| — both endings inside the repeat."""
+        seq = parse_abc(_tune("|:C4[1 D4[2 E4:|"))
+        assert [e["label"] for e in seq["events"]] == ["C4", "D4", "C4", "E4"]
+
+    def test_second_ending_matches_first_length(self):
+        """A two-bar first ending gives a two-bar second ending."""
+        seq = parse_abc(_tune("|:C4:|1 D4|D4:|2 E4|E4|"))
+        assert seq["total_beats"] == 24.0
+
+    def test_plain_repeat_still_doubles(self):
+        seq = parse_abc(_tune("|:C4:|"))
+        assert seq["total_beats"] == 8.0
+
+
+class TestGraceNotes:
+    def test_grace_notes_steal_no_time(self):
+        """{c} is ornamental and must not consume a beat."""
+        assert _durs(_tune("|{c}e G c2|")) == [1.0, 1.0, 2.0]
+
+    def test_grace_notes_keep_bar_valid(self):
+        parse_abc(_tune("|{c}e G c>d|"))
+
+
+class TestMidTuneFields:
+    def test_inline_meter_change(self):
+        """[M:2/4] changes how following bars are measured."""
+        parse_abc(_tune("|c c c c|[M:2/4]c c|[M:4/4]c c c c|"))
+
+    def test_field_line_meter_change(self):
+        """An M: line inside the body changes the meter too."""
+        parse_abc(_tune("|c c c c|\nM:2/4\n|c c|"))
+
+    def test_field_line_key_change_is_not_played(self):
+        """A K: line in the body is a key change, not four notes."""
+        seq = parse_abc(_tune("|c c c c|\nK:G\n|c c c c|"))
+        assert len(seq["events"]) == 8
+
+    def test_field_line_unit_length_change(self):
+        """An L: line rescales the durations that follow."""
+        seq = parse_abc(_tune("|c c c c|\nL:1/8\n|cccc cccc|"))
+        assert seq["events"][-1]["duration_beats"] == 0.5
+
+    def test_inline_voice_switch_still_rejected(self):
+        with pytest.raises(ABCParseError, match="voice switching"):
+            parse_abc(_tune("|c c [V:2]c c|"))
+
+
+class TestBarlineForms:
+    def test_thick_thin_start_barline(self):
+        """[| opens a tune and is not the start of a chord."""
+        seq = parse_abc(_tune("[|c c c c|c c c c|]"))
+        assert len(seq["events"]) == 8
+
+    def test_chord_does_not_span_lines(self):
+        """An unclosed [ must not swallow the following lines."""
+        seq = parse_abc(_tune("|c c c c|\n|c c c c|"))
+        assert len(seq["events"]) == 8
+
+    def test_trailing_bang_is_a_line_break(self):
+        """A lone '!' ending a line is the deprecated line-break directive."""
+        seq = parse_abc(_tune("|c c c c|!\n|c c c c|"))
+        assert len(seq["events"]) == 8
+
+    def test_arpeggio_decoration_accepted(self):
+        parse_abc(_tune("|!arpeggio![ceg]4|"))
+
+    def test_dal_segno_decoration_accepted(self):
+        """Decorations are matched case-insensitively."""
+        parse_abc(_tune("|!D.C.!c c c c|"))
+
+
+# ── Accidental spelling on the way back out ───────────────────────────────────
+
+class TestAccidentalSerialization:
+    def _roundtrip(self, abc):
+        s1 = parse_abc(abc)
+        s2 = parse_abc(to_abc(s1))
+        return s1, s2
+
+    def _notes(self, seq):
+        return [e["notes"] for e in seq["events"]]
+
+    def test_natural_after_bar_accidental_written_explicitly(self):
+        """A natural following a flat in the same bar needs '=', not a bare letter."""
+        out = to_abc(parse_abc(_tune("|_D2 =D2|")))
+        assert "=D" in out
+
+    def test_natural_after_bar_accidental_round_trips(self):
+        s1, s2 = self._roundtrip(_tune("|_D2 =D2|"))
+        assert self._notes(s1) == self._notes(s2)
+
+    def test_bar_accidental_does_not_leak_across_barline(self):
+        """The flat applies to its own bar only; the next bar's D is natural."""
+        s1, s2 = self._roundtrip(_tune("|_D2 z2|D2 z2|"))
+        assert self._notes(s1) == self._notes(s2)
+
+    def test_natural_against_key_signature_written_explicitly(self):
+        """In F major, B is flat by default, so a natural B needs '='."""
+        out = to_abc(parse_abc(_tune("|=B2 z2|", key="F")))
+        assert "=B" in out
+
+    def test_natural_against_key_signature_round_trips(self):
+        s1, s2 = self._roundtrip(_tune("|=B2 z2|", key="F"))
+        assert self._notes(s1) == self._notes(s2)
+
+    def test_key_signature_accidental_still_emitted(self):
+        """Spelling a key-implied flat explicitly stays valid."""
+        s1, s2 = self._roundtrip(_tune("|_B2 z2|", key="F"))
+        assert self._notes(s1) == self._notes(s2)
+
+    def test_chord_accidentals_round_trip(self):
+        s1, s2 = self._roundtrip(_tune("|[_E_G]4|", key="C"))
+        assert self._notes(s1) == self._notes(s2)
+
+    def test_sharp_then_natural_in_one_bar(self):
+        s1, s2 = self._roundtrip(_tune("|^F =F z2|", key="C"))
+        assert self._notes(s1) == self._notes(s2)
+
+
+class TestInvisibleRests:
+    def test_x_takes_time_like_a_rest(self):
+        """x is an invisible rest and still occupies its duration."""
+        seq = parse_abc(_tune("|x2 c2|"))
+        assert seq["events"][0]["at_beat"] == 2.0
+        assert seq["total_beats"] == 4.0
+
+    def test_x_alone_fills_a_bar(self):
+        """A bar of invisible rests is a full bar, not an empty one."""
+        parse_abc(_tune("|x4|c c c c|"))
+
+    def test_y_spacer_takes_no_time(self):
+        """y is a typesetting spacer with no duration."""
+        assert parse_abc(_tune("|c y c c c|"))["total_beats"] == 4.0
+
+
+class TestChordSymbols:
+    def test_symbols_captured_with_their_beat(self):
+        seq = parse_abc(_tune('|"Cmaj7"c c "G7"c c|'))
+        assert seq["chord_symbols"] == [
+            {"at_beat": 0.0, "symbol": "Cmaj7"},
+            {"at_beat": 2.0, "symbol": "G7"},
+        ]
+
+    def test_symbol_on_a_rest_is_kept(self):
+        """Changes commonly sit over a rest, where there is no note to attach to."""
+        seq = parse_abc(_tune('|"Am7"z2 "D7"c2|'))
+        assert [s["symbol"] for s in seq["chord_symbols"]] == ["Am7", "D7"]
+
+    def test_text_annotations_are_not_chords(self):
+        """A leading ^_<>@ marks free text, not a guitar chord."""
+        seq = parse_abc(_tune('|"^fine"c c "C"c c|'))
+        assert [s["symbol"] for s in seq["chord_symbols"]] == ["C"]
+
+    def test_symbols_round_trip(self):
+        abc = _tune('|"Cmaj7"c c "G7"c c|"Am7"z2 "D7"c2|')
+        seq = parse_abc(abc)
+        assert parse_abc(to_abc(seq))["chord_symbols"] == seq["chord_symbols"]
+
+    def test_symbols_appear_in_serialized_abc(self):
+        out = to_abc(parse_abc(_tune('|"Cmaj7"c c "G7"c c|')))
+        assert '"Cmaj7"' in out and '"G7"' in out
+
+    def test_change_under_a_held_note_splits_it_with_a_tie(self):
+        """A chord can only precede a token, so the held note is broken and tied."""
+        seq = parse_abc(_tune('|"C"c4|', meter="4/4"))
+        seq["chord_symbols"].append({"at_beat": 2.0, "symbol": "G7"})
+        out = to_abc(seq)
+        assert '"G7"' in out
+        # The tie keeps it one four-beat note
+        reparsed = parse_abc(out)
+        assert [e["duration_beats"] for e in reparsed["events"]] == [4.0]
+
+    def test_two_symbols_on_one_beat_both_kept(self):
+        seq = parse_abc(_tune('|"C""(alt)"c4|'))
+        assert len(seq["chord_symbols"]) == 2
+
+    def test_trailing_turnaround_survives(self):
+        """Changes written past the last note must not be dropped."""
+        seq = parse_abc(_tune('|c c c c|"G7"z4|'))
+        assert [s["symbol"] for s in seq["chord_symbols"]] == ["G7"]
+        assert parse_abc(to_abc(seq))["chord_symbols"] == seq["chord_symbols"]
+
+    def test_no_symbols_gives_empty_list(self):
+        assert parse_abc(_tune("|c c c c|"))["chord_symbols"] == []
+
+
+class TestBarReportDefersToParser:
+    def test_parsed_abc_reports_no_bar_errors(self):
+        """parse_abc already refuses bad bars, so nothing is left to report."""
+        seq = parse_abc(_tune("c|c c c c|c c c|"))
+        assert per_bar_report(seq) == []
+
+    def test_tie_across_barline_is_not_reported(self):
+        """A note spanning a barline fills both bars, not neither."""
+        seq = parse_abc(_tune("|c4-|c4|"))
+        assert per_bar_report(seq) == []
+
+    def test_rests_do_not_look_like_a_short_bar(self):
+        seq = parse_abc(_tune("|c2 z2|c4|"))
+        assert per_bar_report(seq) == []

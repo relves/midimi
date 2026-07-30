@@ -13,18 +13,24 @@ symbols. Three of this slice's requirements fall out of that one choice:
   - triad mode and dominant-7 mode are two renderings of the same chart, so Wk2's triad blues
     and Wk3's all-dominant blues cannot drift apart.
 
-A chat-authored chart may instead carry literal `symbol` slots. Those still transpose, by
-semitone shift plus key-aware respelling, but that path is lossier — it has to guess the
-diatonic intent that a numeral states outright. Built-ins never take it.
+A chat-authored chart may instead carry literal `symbol` slots, as does any chart derived
+from a tune's own written changes (`chart_from_sequence`). Rendered in their own key those
+symbols pass through untouched, because degree analysis is lossy on real lead-sheet
+spellings — it drops extensions a numeral cannot name (Fma7 → F) and respells roots to fit
+a degree (Bo7 → Cbdim7). Transposing them re-engages that analysis, which has to guess the
+diatonic intent a numeral states outright. Built-ins are always numerals and never guess.
 """
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from sequencer.theory import NOTE_NAMES, key_prefers_flats, midi_note_name
+from sequencer.theory import (
+    NOTE_NAMES, key_prefers_flats, midi_note_name, normalize_chord_quality,
+)
 
 # ── Degrees & spelling ────────────────────────────────────────────────────────
 
@@ -153,6 +159,20 @@ _QUALITY_SUFFIX: dict[str, str] = {
     "major9": "maj9",
     "minor9": "m9",
     "add9": "add9",
+    "dominant11": "11",
+    "dominant13": "13",
+    "minor11": "m11",
+    "dominant7b9": "7b9",
+    "dominant7#5": "7#5",
+    "dominant7#9": "7#9",
+    "dominant7b5": "7b5",
+    "dominant7b13": "7b13",
+    "dominant7alt": "7alt",
+    "dominant7sus4": "7sus4",
+    "dominant9#5": "9#5",
+    "dominant7#5b9": "7#5b9",
+    "major7#11": "maj7#11",
+    "major69": "6/9",
 }
 
 # Numeral suffix to display for each quality, mirroring _QUALITY_SUFFIX. Case carries
@@ -165,6 +185,11 @@ _QUALITY_NUMERAL_SUFFIX: dict[str, str] = {
     "halfdiminished7": "ø7", "diminished7": "°7", "augmented7": "+7",
     "major6": "6", "minor6": "6",
     "dominant9": "9", "major9": "maj9", "minor9": "9", "add9": "add9",
+    "dominant11": "11", "dominant13": "13", "minor11": "11",
+    "dominant7b9": "7b9", "dominant7#5": "7#5", "dominant7#9": "7#9",
+    "dominant7b5": "7b5", "dominant7b13": "7b13", "dominant7alt": "7alt",
+    "dominant7sus4": "7sus4", "dominant9#5": "9#5", "dominant7#5b9": "7#5b9",
+    "major7#11": "maj7#11", "major69": "6/9",
 }
 
 _MINOR_QUALITIES = {"minor", "minor7", "minor6", "minor9", "minormajor7",
@@ -394,14 +419,21 @@ def render_chart(
     for section in chart.sections:
         for pass_index in range(max(1, section.repeat)):
             for raw in section.slots:
-                numeral = _slot_numeral(raw, chart.key, shift, target_key)
-                numeral = apply_mode(numeral, mode)
                 beats = _slot_beats(raw, bpb)
+                verbatim = _verbatim_symbol(raw, shift, mode)
+                try:
+                    numeral = apply_mode(_slot_numeral(raw, chart.key, shift, target_key), mode)
+                except (ValueError, KeyError):
+                    if verbatim is None:
+                        raise
+                    # The roman overlay is a reading aid; a symbol too exotic to place in
+                    # the key still plays fine, so show it without a numeral.
+                    numeral = None
                 slots.append({
-                    "symbol": numeral_to_symbol(numeral, target_key),
-                    "numeral": numeral.text(),
-                    "degree": numeral.degree,
-                    "quality": numeral.quality,
+                    "symbol": verbatim if verbatim is not None else numeral_to_symbol(numeral, target_key),
+                    "numeral": numeral.text() if numeral else "",
+                    "degree": numeral.degree if numeral else 0,
+                    "quality": numeral.quality if numeral else "",
                     "beats": beats,
                     "bars": beats / bpb,
                     "bar": int(at // bpb) + 1,
@@ -409,6 +441,8 @@ def render_chart(
                     "section": section.label,
                     "pass": pass_index + 1,
                 })
+                if raw.get("bass"):
+                    slots[-1]["bass"] = _transpose_note(raw["bass"], shift, target_key)
                 at += beats
 
     return {
@@ -424,6 +458,28 @@ def render_chart(
     }
 
 
+def _transpose_note(note: str, shift: int, target_key: str) -> str:
+    """A bare note name moved up `shift` semitones and spelled for `target_key`."""
+    if not shift:
+        return note
+    pc = (NOTE_NAMES[normalize_root(note)] + shift) % 12
+    return midi_note_name(60 + pc, prefer_flats=bool(key_prefers_flats(target_key)))[:-1]
+
+
+def _verbatim_symbol(slot: dict, shift: int, mode: str) -> str | None:
+    """The slot's own symbol, when nothing about this render should change it.
+
+    A chart authored as literal symbols — imported changes, most of all — is already in
+    its key and its qualities are already chosen. Passing degree analysis over it is
+    lossy: it drops extensions it cannot name as a numeral (Fma7 → F) and respells roots
+    to fit a degree (Bo7 → Cbdim7). So when the render neither transposes nor re-qualifies,
+    hand back exactly what was written.
+    """
+    if shift != 0 or mode != "as_written":
+        return None
+    return slot.get("symbol")
+
+
 def _slot_numeral(slot: dict, source_key: str, shift: int, target_key: str) -> Numeral:
     """The numeral a slot means, whether it was authored as a numeral or a symbol."""
     if "numeral" in slot:
@@ -437,7 +493,13 @@ def _slot_numeral(slot: dict, source_key: str, shift: int, target_key: str) -> N
 
 def to_loop_chords(rendered: dict) -> list[dict]:
     """The `chords` list a LoopConfig wants, from a rendered chart."""
-    return [{"symbol": slot["symbol"], "beats": slot["beats"]} for slot in rendered["slots"]]
+    chords = []
+    for slot in rendered["slots"]:
+        entry = {"symbol": slot["symbol"], "beats": slot["beats"]}
+        if slot.get("bass"):
+            entry["bass"] = slot["bass"]
+        chords.append(entry)
+    return chords
 
 
 def chart_text(rendered: dict, roman: bool = True) -> str:
@@ -458,10 +520,13 @@ def chart_text(rendered: dict, roman: bool = True) -> str:
         entries = by_bar.get(bar)
         if not entries:
             return "%"  # a held chord — standard lead-sheet shorthand
-        label = " ".join(
-            f"{e['symbol']}({e['numeral']})" if roman else e["symbol"] for e in entries
-        )
-        return label
+        parts = []
+        for e in entries:
+            text = e["symbol"] + (f"/{e['bass']}" if e.get("bass") else "")
+            if roman and e["numeral"]:
+                text += f"({e['numeral']})"
+            parts.append(text)
+        return " ".join(parts)
 
     width = max((len(cell(b)) for b in range(1, total_bars + 1)), default=4) + 2
     lines: list[str] = []
@@ -633,6 +698,144 @@ def chart_from_spec(spec: dict) -> Chart:
         default_mode=spec.get("mode", "as_written"),
         description=spec.get("description", ""),
         tags=list(spec.get("tags", [])),
+    )
+
+
+_ALTERNATE_TAIL = re.compile(r'\s*\(\s*[A-G].*\)\s*$')   # "Fo7 (Bb9)" — a suggested substitution
+_OR_TAIL = re.compile(r'\s+or\s+.*$', re.IGNORECASE)      # "D7 or G7"
+
+
+def canonical_symbol(symbol: str) -> str:
+    """One spelling per chord, so a chart doesn't mix "F#m7 (b5)" with "F#m7b5".
+
+    Engravers vary their shorthand within a single sheet. The root is kept exactly as
+    written — respelling that is what the numeral path gets wrong — and only the quality
+    suffix is regularised, using the same parse the voicer will use. A quality with no
+    canonical suffix is left alone rather than flattened.
+    """
+    try:
+        root, quality = symbol_root_quality(symbol)
+        quality = normalize_chord_quality(quality, root)
+    except Exception:
+        return symbol
+    suffix = _QUALITY_SUFFIX.get(quality)
+    if suffix is None:
+        return symbol
+    return root + suffix
+
+
+def split_bass(symbol: str) -> tuple[str, str | None]:
+    """Split "G7/B" into ("G7", "B"). Returns (symbol, None) when there is no slash bass.
+
+    The chord parser reads a slash inconsistently — F6/A comes back as F major6, D7/F as
+    the nonsense quality "7/f" — so charts take the bass note off before asking, and hand
+    it to the bass track separately.
+    """
+    head, slash, bass = symbol.partition("/")
+    if not slash:
+        return symbol, None
+    bass = bass.strip().lstrip("=")
+    if not re.fullmatch(r'[A-G][#b]?', bass) or not head.strip():
+        return symbol, None
+    return head.strip(), bass
+
+
+def lead_sheet_symbol(raw: str) -> str | None:
+    """The chord a lead-sheet annotation actually calls for, or None if it calls for none.
+
+    Engravers write more above the staff than chord changes: "(Dm7)" offers an optional
+    substitution, "/Ab" names a bass note under the chord already sounding, and both mean
+    *keep playing what you were playing*. Only a real change returns a symbol.
+    """
+    text = (raw or "").strip()
+    if not text or text.startswith("(") or text.startswith("/") or text.startswith("-"):
+        return None
+    text = _OR_TAIL.sub("", text)
+    # A trailing "(Bb9)" is an alternative to this chord, not part of its name — unlike
+    # "(b5)" or "(b9)", which are. Uppercase note letters are what tell them apart.
+    text = _ALTERNATE_TAIL.sub("", text).strip()
+    if not re.match(r'^[A-G]', text):
+        return None
+    return text
+
+
+def chart_from_sequence(sequence: dict, *, chart_id: str = "imported", name: str | None = None) -> Chart:
+    """The chord chart written above a parsed tune's staff, as a playable form.
+
+    Chord symbols come out of the parser as {at_beat, symbol} marks with no duration —
+    each one lasts until the next. Anything before the first symbol is a pickup and is
+    dropped, and the last symbol is held to the end of its bar so the form loops squarely.
+    """
+    from sequencer.loop import beats_per_bar
+
+    marks = []
+    for s in sorted(
+        (s for s in (sequence.get("chord_symbols") or []) if s.get("symbol")),
+        key=lambda s: float(s["at_beat"]),
+    ):
+        symbol = lead_sheet_symbol(s["symbol"])
+        if symbol:
+            marks.append({"at_beat": float(s["at_beat"]), "symbol": symbol})
+    if not marks:
+        raise ValueError("This tune has no chord symbols written above the staff")
+
+    time_signature = sequence.get("time_signature") or "4/4"
+    bpb = beats_per_bar(time_signature)
+    key = sequence.get("key") or "C"
+    origin = float(marks[0]["at_beat"])
+
+    # Round the form out to whole bars so the loop point lands on a downbeat. A turnaround
+    # change can be written past the last note — it still needs a bar to sound in.
+    last_mark = marks[-1]["at_beat"]
+    span = max(float(sequence.get("total_beats") or 0.0) - origin, last_mark - origin + 1e-6, bpb)
+    end = origin + math.ceil(span / bpb - 1e-9) * bpb
+
+    slots: list[dict] = []
+    for i, mark in enumerate(marks):
+        at = float(mark["at_beat"])
+        nxt = float(marks[i + 1]["at_beat"]) if i + 1 < len(marks) else end
+        beats = min(nxt, end) - at
+        if beats <= 1e-9:
+            # Two symbols on the same beat, or a symbol past the final barline.
+            continue
+        symbol, bass = split_bass(mark["symbol"])
+        symbol = canonical_symbol(symbol)
+        if slots and slots[-1]["symbol"] == symbol and slots[-1].get("bass") == bass:
+            # Lead sheets restate the standing chord bar after bar; one slot says it once.
+            # A changed bass note is still a change — that is the whole point of a
+            # written-out descending bass line.
+            slots[-1]["beats"] += beats
+        else:
+            slot = {"symbol": symbol, "beats": beats}
+            if bass:
+                slot["bass"] = bass
+            slots.append(slot)
+
+    # Check against the voicer, not the numeral analyser: it is what has to play these.
+    from sequencer.theory import voice_progression
+
+    unreadable = []
+    for slot in slots:
+        try:
+            voice_progression([{"symbol": slot["symbol"], "beats": slot["beats"]}], key=key)
+        except Exception:
+            unreadable.append(slot["symbol"])
+    if unreadable:
+        raise ValueError(
+            "Not chords the voicer can read: "
+            + ", ".join(sorted(set(unreadable)))
+            + " — fix the spelling in the ABC, or loop an ad-hoc chart instead"
+        )
+
+    return Chart(
+        id=chart_id,
+        name=name or sequence.get("title") or "Imported tune",
+        key=key,
+        sections=[ChartSection(slots=slots)],
+        time_signature=time_signature,
+        default_tempo_bpm=float(sequence.get("tempo_bpm") or 100.0),
+        default_mode="as_written",
+        description=f"Changes as written in {sequence.get('title') or 'the tune'}.",
     )
 
 

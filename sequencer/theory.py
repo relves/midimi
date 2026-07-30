@@ -67,6 +67,9 @@ CHORD_INTERVALS: dict[str, list[int]] = {
     "dominant7sus4": [0, 5, 7, 10],
     "major7#11":   [0, 4, 7, 11, 18],
     "major69":     [0, 4, 7, 9, 14],
+    "dominant7b5":  [0, 4, 6, 10],
+    "dominant9#5":  [0, 4, 8, 10, 14],
+    "dominant7#5b9": [0, 4, 8, 10, 13],
 }
 
 _FLAT_ROOTS = {"F", "Bb", "Eb", "Ab", "Db", "Gb", "Cb", "Fb"}
@@ -160,6 +163,11 @@ _QUALITY_ALIASES: dict[str, str] = {
     "7+5": "dominant7#5", "7+": "dominant7#5",
     "7#9": "dominant7#9", "7sharp9": "dominant7#9", "dom7#9": "dominant7#9",
     "7b13": "dominant7b13", "7flat13": "dominant7b13",
+    "7b5": "dominant7b5", "7flat5": "dominant7b5", "7(b5)": "dominant7b5",
+    "7(b9)": "dominant7b9", "7(#9)": "dominant7#9", "7(#5)": "dominant7#5",
+    # Older sheet music writes the augmented fifth as a bare "+" before the extension.
+    "+7": "dominant7#5", "+9": "dominant9#5", "+7b9": "dominant7#5b9",
+    "7#5b9": "dominant7#5b9", "7+b9": "dominant7#5b9", "9#5": "dominant9#5",
     "7alt": "dominant7alt", "alt": "dominant7alt", "7altered": "dominant7alt",
     "7sus4": "dominant7sus4", "7sus": "dominant7sus4",
     "dom7sus4": "dominant7sus4",
@@ -171,6 +179,14 @@ _QUALITY_ALIASES: dict[str, str] = {
     "mmaj7": "minormajor7", "minmaj7": "minormajor7", "mimaj7": "minormajor7",
     "m(maj7)": "minormajor7", "minormaj7": "minormajor7",
     "maj9": "major9", "ma9": "major9",
+
+    # Real Book "ma"/"mi" spellings and the delta sign. music21 knows "maj"/"m"
+    # but not these, and they are all over hand-set lead sheets.
+    "ma": "major", "ma6": "major6", "ma7": "major7",
+    "mi": "minor", "mi6": "minor6", "mi7": "minor7", "mi9": "minor9",
+    "mi11": "minor11", "mi7b5": "halfdiminished7", "mi75": "halfdiminished7",
+    "δ": "major7", "δ7": "major7",
+
     "sus": "sus4", "5": "P5",
     "m11": "minor11", "min11": "minor11", "minor11": "minor11",
 }
@@ -212,6 +228,9 @@ _QUALITY_INTERVAL_OVERRIDE: dict[str, dict[int, str]] = {
     "augmented7":      {8: "A5"},
     "dominant7#5":     {8: "A5"},
     "dominant7alt":    {8: "A5"},
+    "dominant7b5":     {6: "d5"},
+    "dominant9#5":     {8: "A5"},
+    "dominant7#5b9":   {8: "A5"},
 }
 
 _PITCH_RE = re.compile(r"^([A-Ga-g])([#b♯♭]?)(-?\d+)$")
@@ -467,6 +486,7 @@ _QUALITY_PREFERENCE = [
     "dominant7sus4", "dominant7#5", "major9", "dominant9", "minor9",
     "dominant7b9", "dominant7#9", "major69", "major7#11",
     "dominant11", "minor11", "dominant13", "dominant7b13", "dominant7alt",
+    "dominant7b5", "dominant9#5", "dominant7#5b9",
 ]
 
 
